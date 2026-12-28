@@ -350,3 +350,174 @@ def ingest_single_invoice(
     )
     session.commit()
     return inv, case
+
+
+def replay_quarantine_record(
+    session: Session,
+    actor: ActorContext,
+    record_id: str,
+    edited_payload: dict[str, Any],
+    note: str = "",
+) -> tuple[QuarantineRecord, PurchaseOrder]:
+    """Validate and replay a corrected dead-letter quarantine row into the PO ontology."""
+    from fastapi import HTTPException
+
+    qr = session.execute(
+        select(QuarantineRecord).where(
+            QuarantineRecord.id == record_id,
+            QuarantineRecord.tenant_id == actor.tenant_id,
+        )
+    ).scalar_one_or_none()
+    if qr is None:
+        raise HTTPException(status_code=404, detail="Quarantine record not found")
+    if qr.resolved:
+        raise HTTPException(status_code=409, detail="Quarantine record is already resolved")
+
+    norm_row: dict[str, str] = {}
+    for raw_k, raw_v in edited_payload.items():
+        canonical = PO_COLUMN_ALIASES.get(str(raw_k).strip().lower())
+        if canonical is None:
+            continue
+        val = str(raw_v if raw_v is not None else "").strip()
+        if val or canonical not in norm_row:
+            norm_row[canonical] = val
+
+    po_num = norm_row.get("po_number", "")
+    vendor_name = norm_row.get("vendor_name", "")
+    sku = norm_row.get("sku", "")
+    if not po_num or not vendor_name or not sku:
+        raise HTTPException(status_code=422, detail="Replay requires non-empty po_number, vendor_name, and sku.")
+
+    try:
+        qty = int(float(norm_row.get("quantity", "")))
+        price = float(norm_row.get("unit_price", "").replace("$", "").replace(",", ""))
+        if not math.isfinite(qty) or not math.isfinite(price) or qty <= 0 or price < 0:
+            raise ValueError("quantity must be > 0 and unit_price must be finite and >= 0")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid numeric value: {exc}") from exc
+
+    existing_po = session.execute(
+        select(PurchaseOrder).where(
+            PurchaseOrder.tenant_id == actor.tenant_id,
+            PurchaseOrder.po_number == po_num,
+        )
+    ).scalar_one_or_none()
+
+    if existing_po is not None:
+        po = existing_po
+        line_exists = any(ln.sku.strip().upper() == sku.upper() for ln in po.lines)
+        if not line_exists:
+            session.add(
+                POLine(
+                    po_id=po.id,
+                    sku=sku,
+                    description=norm_row.get("description", ""),
+                    quantity=qty,
+                    unit_price=price,
+                )
+            )
+            po.total_usd = round(po.total_usd + qty * price, 2)
+    else:
+        res = resolve_vendor(session, actor.tenant_id, vendor_name)
+        if res.vendor is None:
+            vendor = Vendor(
+                id=f"vnd-{uuid.uuid4().hex[:8]}",
+                tenant_id=actor.tenant_id,
+                canonical_name=vendor_name,
+                risk_tier="unverified",
+            )
+            session.add(vendor)
+            session.flush()
+        else:
+            vendor = res.vendor
+        po = PurchaseOrder(
+            id=f"po-{uuid.uuid4().hex[:10]}",
+            tenant_id=actor.tenant_id,
+            po_number=po_num,
+            vendor_id=vendor.id,
+            total_usd=round(qty * price, 2),
+            issued_at=norm_row.get("issued_at") or "2026-12-27",
+            source_ref=f"quarantine_replay:{qr.id}",
+            lineage={
+                "replayed_from": qr.id,
+                "raw_vendor_name": vendor_name,
+                "entity_match": res.method,
+                "entity_confidence": res.confidence,
+            },
+        )
+        session.add(po)
+        session.flush()
+        session.add(
+            POLine(
+                po_id=po.id,
+                sku=sku,
+                description=norm_row.get("description", ""),
+                quantity=qty,
+                unit_price=price,
+            )
+        )
+
+    qr.resolved = True
+    qr.raw_payload = dict(edited_payload)
+    qr.resolution_note = note.strip() or f"Replayed into PO {po.po_number}."
+    qr.resolved_by = actor.actor
+    session.add(
+        ActionLog(
+            id=f"act-{uuid.uuid4().hex[:10]}",
+            tenant_id=actor.tenant_id,
+            idempotency_key=f"replay:{qr.id}:{uuid.uuid4().hex[:6]}",
+            actor=actor.actor,
+            actor_role=actor.role,
+            action_type="quarantine_replay",
+            previous_status="quarantined",
+            new_status="ingested",
+            note=qr.resolution_note,
+            external_ref=f"PO-{po.po_number}",
+            payload={"quarantine_id": qr.id, "po_number": po.po_number},
+        )
+    )
+    session.commit()
+    session.refresh(qr)
+    session.refresh(po)
+    return qr, po
+
+
+def dismiss_quarantine_record(
+    session: Session,
+    actor: ActorContext,
+    record_id: str,
+    note: str = "",
+) -> QuarantineRecord:
+    from fastapi import HTTPException
+
+    qr = session.execute(
+        select(QuarantineRecord).where(
+            QuarantineRecord.id == record_id,
+            QuarantineRecord.tenant_id == actor.tenant_id,
+        )
+    ).scalar_one_or_none()
+    if qr is None:
+        raise HTTPException(status_code=404, detail="Quarantine record not found")
+    if qr.resolved:
+        raise HTTPException(status_code=409, detail="Quarantine record is already resolved")
+
+    qr.resolved = True
+    qr.resolution_note = note.strip() or "Dismissed as invalid record."
+    qr.resolved_by = actor.actor
+    session.add(
+        ActionLog(
+            id=f"act-{uuid.uuid4().hex[:10]}",
+            tenant_id=actor.tenant_id,
+            idempotency_key=f"dismiss:{qr.id}:{uuid.uuid4().hex[:6]}",
+            actor=actor.actor,
+            actor_role=actor.role,
+            action_type="quarantine_dismiss",
+            previous_status="quarantined",
+            new_status="dismissed",
+            note=qr.resolution_note,
+            payload={"quarantine_id": qr.id},
+        )
+    )
+    session.commit()
+    session.refresh(qr)
+    return qr

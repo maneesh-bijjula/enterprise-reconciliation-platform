@@ -39,6 +39,7 @@ class Settings:
     llm_base_url: str = field(default_factory=lambda: os.getenv("LLM_BASE_URL", "").strip().rstrip("/"))
     llm_api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", "").strip())
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini")
+    llm_embedding_model: str = field(default_factory=lambda: os.getenv("LLM_EMBEDDING_MODEL", "").strip())
 
     # Reconciliation policy thresholds
     price_tolerance_pct: float = field(default_factory=lambda: _get_float("PRICE_TOLERANCE_PCT", 2.0))

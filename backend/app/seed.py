@@ -23,6 +23,7 @@ from app.models import (
     VendorAlias,
 )
 from app.reconciler import reconcile_invoice
+from app.retrieval import index_contract_clauses
 from app.security import ActorContext
 
 SAMPLE_DRIFT_CSV = """PO_NO,VND_NM,ITEM_CODE,item_desc,ORD_QTY,UNIT_COST,TXN_DT,LEGACY_REGION
@@ -388,6 +389,8 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
     )
     session.commit()
 
-    # Run baseline evaluation suite on startup so the ROI/Eval view has immediate verified metrics.
+    # Run baseline evaluation suite and index contract clauses for semantic retrieval.
+    index_contract_clauses(session, settings, tenant_id)
+    session.commit()
     run_eval_suite(session, tenant_id, mode="deterministic-grounded")
     return True

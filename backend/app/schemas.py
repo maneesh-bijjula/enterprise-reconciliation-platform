@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -55,6 +57,23 @@ class SchemaDriftBatchRequest(BaseModel):
     connector: str = Field(default="erp_po_csv", max_length=64)
     filename: str = Field(default="erp_export_drifted.csv", max_length=200)
     csv_text: str = Field(..., max_length=500000)
+
+
+class QuarantineReplayRequest(BaseModel):
+    payload: dict[str, Any]
+    note: str = Field(default="Corrected and replayed from quarantine queue", max_length=500)
+
+
+class QuarantineDismissRequest(BaseModel):
+    note: str = Field(default="Dismissed as invalid source record", max_length=500)
+
+
+class PolicySimulateRequest(BaseModel):
+    price_tolerance_pct: float = Field(default=2.0, ge=0.0, le=50.0, allow_inf_nan=False)
+    qty_tolerance_units: int = Field(default=0, ge=0, le=100)
+    auto_approve_max_usd: float = Field(default=10000.0, ge=0.0, le=1000000.0, allow_inf_nan=False)
+    min_auto_confidence: float = Field(default=0.88, ge=0.0, le=1.0, allow_inf_nan=False)
+    enforce_contract_caps: bool = True
 
 
 class StatsResponse(BaseModel):

@@ -6,30 +6,37 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  FileText,
   FlaskConical,
   GitBranch,
   History,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Sliders,
+  Sparkles,
   Upload,
   XCircle,
 } from 'lucide-react';
-import { apiDownload, apiFetch } from './api';
+import { apiDownload, apiFetch, apiUploadFile } from './api';
+import { PolicySandbox } from './components/PolicySandbox';
 import type {
   AuditItem,
   EvalRun,
   ExceptionCase,
+  GatewayStatus,
   IngestionBatch,
+  KnowledgeSearchResult,
   OntologyData,
   QuarantineRecord,
   Role,
   Stats,
 } from './types';
 
-type Tab = 'overview' | 'queue' | 'intake' | 'ontology' | 'evals' | 'audit';
+type Tab = 'overview' | 'queue' | 'intake' | 'ontology' | 'sandbox' | 'evals' | 'audit';
 
 function fmtUSD(v: number | null | undefined): string {
   if (v === null || v === undefined) return '—';
@@ -113,16 +120,26 @@ export default function App() {
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
   const [runningEval, setRunningEval] = useState(false);
   const [audit, setAudit] = useState<AuditItem[]>([]);
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
+  const [similarContext, setSimilarContext] = useState<KnowledgeSearchResult | null>(null);
+  const [kbQuery, setKbQuery] = useState('freight surcharge volume discount');
+  const [kbResults, setKbResults] = useState<KnowledgeSearchResult | null>(null);
+  const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [editingQrId, setEditingQrId] = useState<string | null>(null);
+  const [qrDraft, setQrDraft] = useState<Record<string, string>>({});
+  const [replayingQrId, setReplayingQrId] = useState<string | null>(null);
 
   const flash = useCallback((kind: 'ok' | 'err', text: string) => {
     setBanner({ kind, text });
     window.setTimeout(() => setBanner((p) => (p?.text === text ? null : p)), 4500);
   }, []);
 
+  const onPolicyError = useCallback((msg: string) => flash('err', msg), [flash]);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [sData, cData, bData, oData, eData, aData] = await Promise.all([
+      const [sData, cData, bData, oData, eData, aData, gData] = await Promise.all([
         apiFetch<Stats>('/api/stats', role),
         apiFetch<{ items: ExceptionCase[] }>('/api/cases', role),
         apiFetch<{ batches: IngestionBatch[]; quarantined: QuarantineRecord[]; sample_drift_csv: string }>(
@@ -132,6 +149,7 @@ export default function App() {
         apiFetch<OntologyData>('/api/ontology', role),
         apiFetch<{ runs: EvalRun[] }>('/api/evals', role),
         apiFetch<{ items: AuditItem[] }>('/api/audit', role),
+        apiFetch<GatewayStatus>('/api/integrations/gateway-status', role),
       ]);
       setStats(sData);
       setCases(cData.items);
@@ -144,6 +162,7 @@ export default function App() {
       setOntology(oData);
       setEvalRuns(eData.runs);
       setAudit(aData.items);
+      setGatewayStatus(gData);
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to reach reconciliation backend');
     } finally {
@@ -162,6 +181,24 @@ export default function App() {
     return c.status === statusFilter;
   });
   const selectedCase = filteredCases.find((c) => c.id === selectedCaseId) ?? filteredCases[0] ?? null;
+
+  useEffect(() => {
+    if (!selectedCase?.id) {
+      setSimilarContext(null);
+      return;
+    }
+    let cancelled = false;
+    void apiFetch<{ similar_context?: KnowledgeSearchResult }>(`/api/cases/${selectedCase.id}`, role)
+      .then((res) => {
+        if (!cancelled) setSimilarContext(res.similar_context ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setSimilarContext(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCase?.id, role]);
 
   const takeAction = async (action: 'approve' | 'reject' | 'credit_memo' | 'escalate') => {
     if (!selectedCase || acting) return;
@@ -266,6 +303,114 @@ export default function App() {
     }
   };
 
+  const handlePdfUpload = async (file: File) => {
+    if (uploadingPdf) return;
+    setUploadingPdf(true);
+    try {
+      const res = await apiUploadFile<{ parsed: { invoice_number: string; page_count: number; line_count: number }; case: ExceptionCase }>(
+        '/api/ingest/pdf',
+        role,
+        file
+      );
+      setSelectedCaseId(res.case.id);
+      setStatusFilter('all');
+      setTab('queue');
+      flash(
+        'ok',
+        `Parsed PDF ${res.parsed.invoice_number} (${res.parsed.page_count}p, ${res.parsed.line_count} lines) → ${res.case.decision}`
+      );
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'PDF upload failed');
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
+  const handleRunSamplePdf = async (variant: 'clean' | 'variance' | 'injection') => {
+    if (uploadingPdf) return;
+    setUploadingPdf(true);
+    try {
+      const r = await fetch(`/api/ingest/sample.pdf?variant=${variant}`);
+      if (!r.ok) throw new Error('Failed to generate sample PDF');
+      const blob = await r.blob();
+      const file = new File([blob], `sample_invoice_${variant}.pdf`, { type: 'application/pdf' });
+      const res = await apiUploadFile<{ parsed: { invoice_number: string }; case: ExceptionCase }>(
+        '/api/ingest/pdf',
+        role,
+        file
+      );
+      setSelectedCaseId(res.case.id);
+      setStatusFilter('all');
+      setTab('queue');
+      flash('ok', `Parsed ${res.parsed.invoice_number} → ${res.case.exception_codes.join(', ') || 'clean match'}`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Sample PDF test failed');
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
+  const startEditQuarantine = (q: QuarantineRecord) => {
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(q.raw_payload || {})) {
+      next[k] = String(v ?? '');
+    }
+    setQrDraft(next);
+    setEditingQrId(q.id);
+  };
+
+  const handleReplayQuarantine = async (recordId: string) => {
+    if (replayingQrId) return;
+    setReplayingQrId(recordId);
+    try {
+      const res = await apiFetch<{ po_number: string; po_total_usd: number }>(
+        `/api/ingest/quarantine/${recordId}/replay`,
+        role,
+        { method: 'POST', body: JSON.stringify({ payload: qrDraft, note: 'Corrected and replayed via workbench' }) }
+      );
+      flash('ok', `Replayed into PO ${res.po_number} (${fmtUSD(res.po_total_usd)})`);
+      setEditingQrId(null);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Replay failed');
+    } finally {
+      setReplayingQrId(null);
+    }
+  };
+
+  const handleDismissQuarantine = async (recordId: string) => {
+    if (replayingQrId) return;
+    setReplayingQrId(recordId);
+    try {
+      await apiFetch(`/api/ingest/quarantine/${recordId}/dismiss`, role, {
+        method: 'POST',
+        body: JSON.stringify({ note: 'Dismissed via workbench' }),
+      });
+      flash('ok', 'Quarantined record dismissed');
+      setEditingQrId(null);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Dismiss failed');
+    } finally {
+      setReplayingQrId(null);
+    }
+  };
+
+  const handleKnowledgeSearch = async () => {
+    if (!kbQuery.trim()) return;
+    try {
+      const res = await apiFetch<KnowledgeSearchResult>(
+        `/api/search/knowledge?q=${encodeURIComponent(kbQuery.trim())}&top_k=5`,
+        role
+      );
+      setKbResults(res);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Semantic search failed');
+    }
+  };
+
   const runEval = async () => {
     setRunningEval(true);
     try {
@@ -314,7 +459,9 @@ export default function App() {
             </select>
           </div>
           <span className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
-            {stats ? `${stats.database_dialect} · ${stats.llm_mode}` : 'connecting…'}
+            {stats
+              ? `${stats.database_dialect} · ${gatewayStatus?.retrieval_backend ?? 'vector'} · ${stats.llm_mode}`
+              : 'connecting…'}
           </span>
           <button
             type="button"
@@ -364,6 +511,7 @@ export default function App() {
             ['overview', 'Overview & ROI', Activity],
             ['intake', 'Data Intake & Drift', FileSpreadsheet],
             ['ontology', 'Ontology Graph', Database],
+            ['sandbox', 'Policy Sandbox', Sliders],
             ['evals', 'Adversarial Eval', FlaskConical],
             ['audit', `Audit Log (${audit.length})`, History],
           ] as const
@@ -591,6 +739,33 @@ export default function App() {
                   </div>
                 )}
 
+                {similarContext && similarContext.items.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                        <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                        Semantic Contract &amp; Precedent Matches
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {similarContext.backend} · {similarContext.embedding_model}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {similarContext.items.map((m) => (
+                        <div key={m.id} className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-sky-300">{m.title}</span>
+                            <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                              {(m.similarity * 100).toFixed(1)}% · {m.chunk_type === 'resolved_case' ? 'precedent' : 'clause'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-300">{m.content}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* HITL Actions */}
                 <div className="space-y-2.5 rounded-xl border border-sky-500/20 bg-sky-500/5 p-4">
                   <div className="flex items-center justify-between text-xs">
@@ -710,6 +885,59 @@ export default function App() {
       {/* 3. Data Intake & Drift */}
       {tab === 'intake' && (
         <div className="space-y-5">
+          <div className="flex flex-col gap-3 rounded-2xl border border-sky-500/25 bg-sky-500/5 p-5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <FileText className="h-4 w-4 text-sky-400" />
+                Upload Real Invoice PDF (Binary Parser + Injection Guard)
+              </div>
+              <p className="text-xs text-slate-300">
+                Extracts text, line items, and totals from binary PDFs via <span className="font-mono">pypdf</span>, runs prompt-injection scanning, resolves vendor aliases, and executes 3-way match.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400">
+                <Upload className="h-3.5 w-3.5" />
+                {uploadingPdf ? 'Parsing…' : 'Upload PDF'}
+                <input
+                  aria-label="Upload PDF invoice"
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  disabled={uploadingPdf}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handlePdfUpload(f);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                disabled={uploadingPdf}
+                onClick={() => void handleRunSamplePdf('variance')}
+                className="cursor-pointer rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-60"
+              >
+                Try Variance PDF
+              </button>
+              <button
+                type="button"
+                disabled={uploadingPdf}
+                onClick={() => void handleRunSamplePdf('injection')}
+                className="cursor-pointer rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-60"
+              >
+                Try Injection PDF
+              </button>
+              <a
+                href="/api/ingest/sample.pdf?variant=variance"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Sample PDF
+              </a>
+            </div>
+          </div>
+
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
               <div className="flex items-center justify-between">
@@ -828,17 +1056,89 @@ export default function App() {
             </div>
 
             <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
-              <h3 className="text-sm font-semibold text-white">Dead-Letter Quarantine ({quarantined.length})</h3>
-              {quarantined.map((q) => (
-                <div key={q.id} className="space-y-1 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3 text-xs">
-                  <div className="flex justify-between font-medium text-rose-300">
-                    <span>Row #{q.row_number}</span>
-                    <span className="font-mono text-[10px]">{q.connector}</span>
+              <h3 className="text-sm font-semibold text-white">
+                Dead-Letter Quarantine ({quarantined.filter((q) => !q.resolved).length} open / {quarantined.length} total)
+              </h3>
+              {quarantined.map((q) => {
+                const isEditing = editingQrId === q.id;
+                return (
+                  <div
+                    key={q.id}
+                    className={`space-y-2 rounded-xl border p-3 text-xs ${
+                      q.resolved
+                        ? 'border-emerald-500/25 bg-emerald-500/5 opacity-80'
+                        : 'border-rose-500/25 bg-rose-500/5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-medium">
+                      <span className={q.resolved ? 'text-emerald-300' : 'text-rose-300'}>
+                        Row #{q.row_number} {q.resolved ? '· RESOLVED' : ''}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[10px] text-slate-400">{q.connector}</span>
+                        {!q.resolved && !isEditing && (
+                          <button
+                            type="button"
+                            onClick={() => startEditQuarantine(q)}
+                            className="cursor-pointer rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20"
+                          >
+                            Edit &amp; Replay
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-slate-200">{q.reason}</div>
+                    {q.resolved && q.resolution_note && (
+                      <div className="text-[11px] text-emerald-300">
+                        {q.resolution_note} {q.resolved_by ? `(${q.resolved_by})` : ''}
+                      </div>
+                    )}
+                    {isEditing ? (
+                      <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          {Object.entries(qrDraft).map(([k, v]) => (
+                            <label key={k} className="space-y-0.5 text-[10px]">
+                              <span className="font-mono text-slate-400">{k}</span>
+                              <input
+                                value={v}
+                                onChange={(e) => setQrDraft((prev) => ({ ...prev, [k]: e.target.value }))}
+                                className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={replayingQrId === q.id}
+                            onClick={() => void handleReplayQuarantine(q.id)}
+                            className="cursor-pointer rounded bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
+                          >
+                            {replayingQrId === q.id ? 'Replaying…' : 'Replay into Ontology'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={replayingQrId === q.id}
+                            onClick={() => void handleDismissQuarantine(q.id)}
+                            className="cursor-pointer rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20"
+                          >
+                            Dismiss
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingQrId(null)}
+                            className="cursor-pointer rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <pre className="overflow-x-auto text-[10px] text-slate-400">{JSON.stringify(q.raw_payload)}</pre>
+                    )}
                   </div>
-                  <div className="text-slate-200">{q.reason}</div>
-                  <pre className="overflow-x-auto text-[10px] text-slate-400">{JSON.stringify(q.raw_payload)}</pre>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -846,7 +1146,56 @@ export default function App() {
 
       {/* 4. Ontology Explorer */}
       {tab === 'ontology' && ontology && (
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="space-y-5">
+          <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Sparkles className="h-4 w-4 text-sky-400" />
+                Semantic Contract &amp; Precedent Search
+              </div>
+              <span className="font-mono text-[10px] text-slate-400">
+                backend: {kbResults?.backend ?? gatewayStatus?.retrieval_backend ?? 'sqlite-cosine'}
+              </span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                aria-label="Semantic knowledge query"
+                value={kbQuery}
+                onChange={(e) => setKbQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleKnowledgeSearch();
+                }}
+                placeholder="Search contract clauses, SKUs, or resolved exception precedents…"
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleKnowledgeSearch()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+              >
+                <Search className="h-3.5 w-3.5" />
+                Search
+              </button>
+            </div>
+            {kbResults && (
+              <div className="grid gap-2 md:grid-cols-2">
+                {kbResults.items.map((m) => (
+                  <div key={m.id} className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-sky-300">{m.title}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-emerald-300">
+                        {(m.similarity * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-300">{m.content}</div>
+                    <div className="mt-1 font-mono text-[10px] text-slate-500">{m.chunk_type} · {m.source_doc}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {ontology.vendors.map((v) => {
             const vPos = ontology.purchase_orders.filter((p) => p.vendor_id === v.id);
             return (
@@ -893,7 +1242,13 @@ export default function App() {
               </div>
             );
           })}
+          </div>
         </div>
+      )}
+
+      {/* 4b. Policy Tuning Sandbox */}
+      {tab === 'sandbox' && (
+        <PolicySandbox role={role} onError={onPolicyError} />
       )}
 
       {/* 5. Adversarial Eval */}

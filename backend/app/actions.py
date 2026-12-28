@@ -6,7 +6,9 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import Settings
 from app.models import ActionLog, ExceptionCase, Invoice
+from app.retrieval import index_resolved_case_precedent
 from app.security import ActorContext, require_role
 
 _ACTION_TO_STATUS = {
@@ -31,6 +33,7 @@ def execute_case_action(
     action: str,
     idempotency_key: str,
     note: str = "",
+    settings: Settings | None = None,
 ) -> tuple[ExceptionCase, ActionLog, bool]:
     """Execute an idempotent, RBAC-gated HITL action and simulated ERP write-back.
 
@@ -100,6 +103,8 @@ def execute_case_action(
         },
     )
     session.add(log)
+    if settings is not None:
+        index_resolved_case_precedent(session, settings, case, action, log.note)
     session.commit()
     session.refresh(case)
     session.refresh(log)
