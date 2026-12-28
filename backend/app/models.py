@@ -246,11 +246,12 @@ class ExceptionCase(Base):
 
 class ActionLog(Base):
     __tablename__ = "action_logs"
+    __table_args__ = (UniqueConstraint("tenant_id", "idempotency_key", name="uq_action_tenant_idem"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, default="acme-ops")
     case_id: Mapped[str | None] = mapped_column(ForeignKey("exception_cases.id", ondelete="SET NULL"), nullable=True, index=True)
-    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), index=True)
     actor: Mapped[str] = mapped_column(String(128))
     actor_role: Mapped[str] = mapped_column(String(32))
     action_type: Mapped[str] = mapped_column(String(64))  # ingest, auto_approve, approve, reject, credit_memo, escalate, rollback

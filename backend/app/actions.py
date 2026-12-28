@@ -49,6 +49,11 @@ def execute_case_action(
         )
     ).scalar_one_or_none()
     if existing_log is not None:
+        if existing_log.case_id != case_id or existing_log.action_type != action:
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key was already used for a different case or action.",
+            )
         case = session.get(ExceptionCase, existing_log.case_id) if existing_log.case_id else None
         if case is None:
             raise HTTPException(status_code=404, detail="Case not found")
@@ -125,13 +130,19 @@ def rollback_action(
     case = session.get(ExceptionCase, target.case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="Associated case not found")
+    # Prevent approvers from reverting admin governance decisions on injection-flagged cases.
+    if case.prompt_injection_blocked:
+        require_role(actor, "admin")
     invoice = session.get(Invoice, case.invoice_id)
 
     prev_status = case.status
     target.rolled_back = True
     case.status = target.previous_status or "open"
     if invoice is not None:
-        invoice.status = "auto_approved" if case.status == "auto_approved" else "in_review"
+        if case.status in {"auto_approved", "approved", "rejected", "credit_requested"}:
+            invoice.status = case.status
+        else:
+            invoice.status = "in_review"
 
     rb_log = ActionLog(
         id=f"act-{uuid.uuid4().hex[:10]}",

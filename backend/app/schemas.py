@@ -1,39 +1,60 @@
 from __future__ import annotations
 
-from typing import Any
+from pydantic import BaseModel, Field, field_validator
 
-from pydantic import BaseModel, Field
+
+class InvoiceLineInput(BaseModel):
+    sku: str = Field(..., min_length=1, max_length=64)
+    description: str = Field(default="", max_length=255)
+    quantity: int = Field(..., gt=0)
+    unit_price: float = Field(..., ge=0, allow_inf_nan=False)
+
+    @field_validator("sku")
+    @classmethod
+    def _strip_sku(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("sku must not be blank")
+        return s
 
 
 class ActionRequest(BaseModel):
     action: str = Field(..., pattern="^(approve|reject|credit_memo|escalate)$")
-    note: str = ""
+    note: str = Field(default="", max_length=1000)
     idempotency_key: str = Field(..., min_length=4, max_length=128)
 
 
 class RollbackRequest(BaseModel):
-    note: str = "Rolled back by reviewer"
+    note: str = Field(default="Rolled back by reviewer", max_length=1000)
 
 
 class RawInvoiceIngestRequest(BaseModel):
-    filename: str = "manual_invoice.json"
-    invoice_number: str
-    po_number: str = ""
-    vendor_name: str
-    invoice_date: str = "2026-12-27"
-    subtotal_usd: float = 0.0
-    tax_usd: float = 0.0
-    freight_usd: float = 0.0
-    total_usd: float
-    lines: list[dict[str, Any]] = Field(default_factory=list)
-    evidence_text: str = ""
-    evidence_title: str = "Vendor Email Attachment"
+    filename: str = Field(default="manual_invoice.json", max_length=200)
+    invoice_number: str = Field(..., min_length=1, max_length=64)
+    po_number: str = Field(default="", max_length=64)
+    vendor_name: str = Field(..., min_length=1, max_length=255)
+    invoice_date: str = Field(default="2026-12-27", max_length=32)
+    subtotal_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    tax_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    freight_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    total_usd: float = Field(..., ge=0, allow_inf_nan=False)
+    lines: list[InvoiceLineInput] = Field(default_factory=list, max_length=500)
+    evidence_text: str = Field(default="", max_length=20000)
+    evidence_title: str = Field(default="Vendor Email Attachment", max_length=200)
+
+    @field_validator("invoice_number", "vendor_name")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("field must not be blank")
+        return s
 
 
 class SchemaDriftBatchRequest(BaseModel):
-    connector: str = "erp_po_csv"
-    filename: str = "erp_export_drifted.csv"
-    csv_text: str
+    connector: str = Field(default="erp_po_csv", max_length=64)
+    filename: str = Field(default="erp_export_drifted.csv", max_length=200)
+    csv_text: str = Field(..., max_length=500000)
 
 
 class StatsResponse(BaseModel):

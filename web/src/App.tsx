@@ -17,7 +17,7 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
-import { apiFetch } from './api';
+import { apiDownload, apiFetch } from './api';
 import type {
   AuditItem,
   EvalRun,
@@ -90,6 +90,9 @@ export default function App() {
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState('');
   const [acting, setActing] = useState(false);
+  const [ingestingCsv, setIngestingCsv] = useState(false);
+  const [submittingInvoice, setSubmittingInvoice] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
 
   const [batches, setBatches] = useState<IngestionBatch[]>([]);
   const [quarantined, setQuarantined] = useState<QuarantineRecord[]>([]);
@@ -158,13 +161,14 @@ export default function App() {
     if (statusFilter === 'resolved') return c.status === 'approved' || c.status === 'rejected' || c.status === 'credit_requested';
     return c.status === statusFilter;
   });
-  const selectedCase = cases.find((c) => c.id === selectedCaseId) ?? filteredCases[0] ?? null;
+  const selectedCase = filteredCases.find((c) => c.id === selectedCaseId) ?? filteredCases[0] ?? null;
 
   const takeAction = async (action: 'approve' | 'reject' | 'credit_memo' | 'escalate') => {
     if (!selectedCase || acting) return;
     setActing(true);
     try {
-      const idemKey = `ui-${selectedCase.id}-${action}-${Date.now()}`;
+      const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}`;
+      const idemKey = `ui-${selectedCase.id}-${action}-${rand}`;
       const res = await apiFetch<{
         action: { external_ref: string; new_status: string };
         replayed_idempotent: boolean;
@@ -183,6 +187,8 @@ export default function App() {
   };
 
   const handleRollback = async (actionId: string) => {
+    if (rollingBackId) return;
+    setRollingBackId(actionId);
     try {
       const res = await apiFetch<{ rollback_action: { external_ref: string; new_status: string } }>(
         `/api/actions/${actionId}/rollback`,
@@ -193,10 +199,14 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Rollback denied');
+    } finally {
+      setRollingBackId(null);
     }
   };
 
   const handleCsvIngest = async () => {
+    if (ingestingCsv) return;
+    setIngestingCsv(true);
     try {
       const res = await apiFetch<IngestionBatch>('/api/ingest/csv', role, {
         method: 'POST',
@@ -209,10 +219,14 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'CSV ingest failed');
+    } finally {
+      setIngestingCsv(false);
     }
   };
 
   const handleInvoiceSubmit = async () => {
+    if (submittingInvoice) return;
+    setSubmittingInvoice(true);
     const subtotal = Number(invQty) * Number(invPrice);
     const total = subtotal + Number(invFreight);
     try {
@@ -233,11 +247,22 @@ export default function App() {
         }),
       });
       setSelectedCaseId(res.case.id);
+      setStatusFilter('all');
       setTab('queue');
       flash('ok', `Reconciled ${res.case.invoice_number} → ${res.case.decision} (${res.case.exception_codes.join(', ') || 'clean'})`);
       await refreshAll();
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Invoice ingest failed');
+    } finally {
+      setSubmittingInvoice(false);
+    }
+  };
+
+  const handleAuditExport = async () => {
+    try {
+      await apiDownload('/api/export/audit.csv', role, 'reconciliation_audit.csv');
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Audit CSV export failed');
     }
   };
 
@@ -332,7 +357,7 @@ export default function App() {
       </section>
 
       {/* Tabs */}
-      <nav className="mb-5 flex gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-900/60 p-1">
+      <nav role="tablist" aria-label="Workbench sections" className="mb-5 flex gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-900/60 p-1">
         {(
           [
             ['queue', `Exception Queue (${stats?.open_exceptions ?? 0})`, AlertTriangle],
@@ -345,6 +370,8 @@ export default function App() {
         ).map(([id, label, Icon]) => (
           <button
             key={id}
+            role="tab"
+            aria-selected={tab === id}
             type="button"
             onClick={() => setTab(id)}
             className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition ${
@@ -576,10 +603,16 @@ export default function App() {
                   </div>
                   <input
                     value={actionNote}
+                    aria-label="Reviewer rationale"
                     onChange={(e) => setActionNote(e.target.value)}
                     placeholder="Reviewer rationale (recorded in immutable audit log)"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
                   />
+                  {selectedCase.prompt_injection_blocked && role !== 'admin' && (
+                    <div className="text-[11px] text-rose-300">
+                      Security gate: approving this prompt-injection case requires <span className="font-mono font-semibold">admin</span> role.
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
@@ -682,12 +715,14 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-white">Ingest Drifted ERP PO CSV</h2>
                 <input
+                  aria-label="CSV batch filename"
                   value={csvFilename}
                   onChange={(e) => setCsvFilename(e.target.value)}
                   className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono text-slate-200"
                 />
               </div>
               <textarea
+                aria-label="ERP PO CSV payload"
                 rows={7}
                 value={csvDraft}
                 onChange={(e) => setCsvDraft(e.target.value)}
@@ -695,11 +730,12 @@ export default function App() {
               />
               <button
                 type="button"
+                disabled={ingestingCsv}
                 onClick={() => void handleCsvIngest()}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60"
               >
                 <Upload className="h-3.5 w-3.5" />
-                Ingest &amp; Detect Schema Drift
+                {ingestingCsv ? 'Ingesting…' : 'Ingest & Detect Schema Drift'}
               </button>
             </div>
 
@@ -744,6 +780,7 @@ export default function App() {
                 </label>
               </div>
               <textarea
+                aria-label="Vendor email evidence text"
                 rows={3}
                 value={invEmail}
                 onChange={(e) => setInvEmail(e.target.value)}
@@ -751,11 +788,12 @@ export default function App() {
               />
               <button
                 type="button"
+                disabled={submittingInvoice}
                 onClick={() => void handleInvoiceSubmit()}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
-                Ingest &amp; Run 3-Way Match
+                {submittingInvoice ? 'Reconciling…' : 'Ingest & Run 3-Way Match'}
               </button>
             </div>
           </div>
@@ -935,13 +973,14 @@ export default function App() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">Immutable Action &amp; Write-Back Ledger</h2>
-            <a
-              href="/api/export/audit.csv"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            <button
+              type="button"
+              onClick={() => void handleAuditExport()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
             >
               <Download className="h-3.5 w-3.5" />
               Export CSV
-            </a>
+            </button>
           </div>
           <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
             <table className="w-full text-left text-xs">
@@ -978,11 +1017,12 @@ export default function App() {
                         {canRollback && (
                           <button
                             type="button"
+                            disabled={rollingBackId === a.id}
                             onClick={() => void handleRollback(a.id)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-60"
                           >
                             <RotateCcw className="h-3 w-3" />
-                            Rollback
+                            {rollingBackId === a.id ? 'Reverting…' : 'Rollback'}
                           </button>
                         )}
                       </td>

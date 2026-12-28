@@ -17,7 +17,10 @@ RUN pip install --no-cache-dir -r ./backend/requirements.txt
 
 COPY backend/app ./app
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN mkdir -p /app/data
+RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appgroup /app
+USER appuser
 
 EXPOSE 8000
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

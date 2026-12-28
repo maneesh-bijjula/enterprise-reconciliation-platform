@@ -1,22 +1,45 @@
 import type { Role } from './types';
 
+function buildHeaders(role: Role, existing?: HeadersInit, hasBody?: boolean): Headers {
+  const headers = new Headers(existing);
+  headers.set('X-Actor-Role', role);
+  headers.set('X-Actor-Name', `${role}@acme-ops.com`);
+  headers.set('X-Tenant-Id', 'acme-ops');
+  if (hasBody && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return headers;
+}
+
 export async function apiFetch<T>(
   path: string,
   role: Role,
   options: RequestInit = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers);
-  headers.set('X-Actor-Role', role);
-  headers.set('X-Actor-Name', `${role}@acme-ops.com`);
-  headers.set('X-Tenant-Id', 'acme-ops');
-  if (options.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...options,
+    headers: buildHeaders(role, options.headers, Boolean(options.body)),
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(body?.detail || `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
+}
+
+export async function apiDownload(path: string, role: Role, filename: string): Promise<void> {
+  const res = await fetch(path, { headers: buildHeaders(role) });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(body?.detail || `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
 }
