@@ -22,6 +22,7 @@ from app.models import (
     Vendor,
     VendorAlias,
 )
+from app.policies import ensure_default_policy
 from app.reconciler import reconcile_invoice
 from app.retrieval import index_contract_clauses
 from app.security import ActorContext
@@ -389,7 +390,8 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
     )
     session.commit()
 
-    # Run baseline evaluation suite and index contract clauses for semantic retrieval.
+    # Seed default active policy version & index contract clauses for semantic retrieval.
+    ensure_default_policy(session, settings, tenant_id)
     index_contract_clauses(session, settings, tenant_id)
     session.commit()
     run_eval_suite(session, tenant_id, mode="deterministic-grounded")

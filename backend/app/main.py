@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import csv
+import hmac
 import io
-from contextlib import asynccontextmanager
+import time
+import uuid
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +19,7 @@ from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 
 from app.actions import execute_case_action, rollback_action
+from app.auth import issue_hs256_jwt
 from app.config import Settings, load_settings
 from app.db import Database
 from app.eval_runner import run_eval_suite
@@ -26,29 +31,38 @@ from app.ingestion import (
 )
 from app.models import (
     ActionLog,
+    CaseApproval,
     ContractClause,
     EvalRun,
     EvidenceDoc,
     ExceptionCase,
     IngestionBatch,
     Invoice,
+    OutboxEvent,
+    PolicyVersion,
     PurchaseOrder,
     QuarantineRecord,
     Shipment,
     Vendor,
 )
+from app.observability import MetricsRegistry, log_access
+from app.outbox import get_simulated_outage, process_outbox_once, retry_outbox_event, set_simulated_outage
 from app.pdf_parser import MAX_PDF_BYTES, build_sample_invoice_pdf, parse_invoice_pdf
+from app.policies import create_policy_draft, ensure_default_policy, promote_policy_version
 from app.policy_sim import simulate_policy
 from app.retrieval import search_knowledge
 from app.schemas import (
     ActionRequest,
     InvoiceLineInput,
+    OutboxFaultRequest,
     PolicySimulateRequest,
+    PolicyVersionCreateRequest,
     QuarantineDismissRequest,
     QuarantineReplayRequest,
     RawInvoiceIngestRequest,
     RollbackRequest,
     SchemaDriftBatchRequest,
+    TokenRequest,
 )
 from app.security import ActorContext, extract_actor, require_role
 from app.seed import SAMPLE_DRIFT_CSV, seed_demo_data
@@ -67,6 +81,7 @@ def _serialize_case(
     invoices_map: dict[str, Invoice] | None = None,
     vendors_map: dict[str, Vendor] | None = None,
     docs_map: dict[str, EvidenceDoc] | None = None,
+    approvals_map: dict[str, list[CaseApproval]] | None = None,
 ) -> dict[str, Any]:
     inv = invoices_map.get(c.invoice_id) if invoices_map is not None else session.get(Invoice, c.invoice_id)
     vendor = (
@@ -78,6 +93,11 @@ def _serialize_case(
         docs_map.get(inv.evidence_doc_id)
         if (inv and inv.evidence_doc_id and docs_map is not None)
         else (session.get(EvidenceDoc, inv.evidence_doc_id) if (inv and inv.evidence_doc_id) else None)
+    )
+    approvals = (
+        approvals_map.get(c.id, [])
+        if approvals_map is not None
+        else list(session.execute(select(CaseApproval).where(CaseApproval.case_id == c.id)).scalars().all())
     )
     return {
         "id": c.id,
@@ -117,7 +137,55 @@ def _serialize_case(
             else None
         ),
         "lineage": inv.lineage if inv else {},
+        "approvals": [
+            {
+                "actor": ap.actor,
+                "actor_role": ap.actor_role,
+                "decision": ap.decision,
+                "note": ap.note,
+                "created_at": ap.created_at.isoformat() if ap.created_at else "",
+            }
+            for ap in approvals
+        ],
         "created_at": c.created_at.isoformat() if c.created_at else "",
+    }
+
+
+def _serialize_policy(p: PolicyVersion) -> dict[str, Any]:
+    return {
+        "id": p.id,
+        "version": p.version,
+        "name": p.name,
+        "status": p.status,
+        "price_tolerance_pct": p.price_tolerance_pct,
+        "qty_tolerance_units": p.qty_tolerance_units,
+        "auto_approve_max_usd": p.auto_approve_max_usd,
+        "maker_checker_threshold_usd": p.maker_checker_threshold_usd,
+        "min_auto_confidence": p.min_auto_confidence,
+        "enforce_contract_caps": p.enforce_contract_caps,
+        "notes": p.notes,
+        "created_by": p.created_by,
+        "promoted_by": p.promoted_by,
+        "created_at": p.created_at.isoformat() if p.created_at else "",
+        "promoted_at": p.promoted_at.isoformat() if p.promoted_at else "",
+    }
+
+
+def _serialize_outbox(e: OutboxEvent) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "event_type": e.event_type,
+        "aggregate_id": e.aggregate_id,
+        "idempotency_key": e.idempotency_key,
+        "target_url": e.target_url,
+        "signature_sha256": e.signature_sha256,
+        "status": e.status,
+        "attempts": e.attempts,
+        "max_attempts": e.max_attempts,
+        "last_error": e.last_error,
+        "next_attempt_at": e.next_attempt_at.isoformat() if e.next_attempt_at else "",
+        "delivered_at": e.delivered_at.isoformat() if e.delivered_at else "",
+        "created_at": e.created_at.isoformat() if e.created_at else "",
     }
 
 
@@ -128,14 +196,34 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
     if auto_seed:
         with database.session() as sess:
             seed_demo_data(sess, cfg)
+            ensure_default_policy(sess, cfg, "acme-ops")
+            sess.commit()
+
+    metrics = MetricsRegistry()
+
+    async def _outbox_loop() -> None:
+        while True:
+            await asyncio.sleep(3.0)
+            with suppress(Exception), database.session() as sess:
+                process_outbox_once(sess, cfg)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        yield
+        task: asyncio.Task[None] | None = None
+        if cfg.outbox_worker_enabled:
+            task = asyncio.create_task(_outbox_loop())
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
-    app = FastAPI(title="Enterprise Reconciliation Platform", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="Enterprise Reconciliation Platform", version="3.0.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.db = database
+    app.state.metrics = metrics
 
     if cfg.allowed_origins:
         app.add_middleware(
@@ -149,15 +237,59 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         yield from database.dependency()
 
     def get_actor(request: Request) -> ActorContext:
-        return extract_actor(request, cfg.admin_api_key)
+        return extract_actor(request, cfg.admin_api_key, auth_mode=cfg.auth_mode, jwt_secret=cfg.jwt_secret)
 
     @app.middleware("http")
-    async def security_headers(request: Request, call_next):
+    async def security_headers_and_observability(request: Request, call_next):
+        req_id = (request.headers.get("X-Request-Id") or "").strip()[:64] or uuid.uuid4().hex[:16]
+        t0 = time.perf_counter()
         response = await call_next(request)
+        elapsed_s = time.perf_counter() - t0
+        response.headers.setdefault("X-Request-Id", req_id)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        path = request.url.path
+        metrics.observe_request(request.method, path, response.status_code, elapsed_s)
+        if not path.startswith("/assets/") and path != "/metrics":
+            log_access(
+                request_id=req_id,
+                method=request.method,
+                path=path,
+                status=response.status_code,
+                duration_ms=elapsed_s * 1000.0,
+                tenant_id=request.headers.get("X-Tenant-Id", ""),
+                actor_role=request.headers.get("X-Actor-Role", ""),
+            )
         return response
+
+    @app.get("/metrics")
+    def prometheus_metrics(session: Session = Depends(get_session)):
+        body = metrics.render_prometheus(session)
+        return Response(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    @app.post("/api/auth/token")
+    def issue_token(body: TokenRequest, request: Request) -> dict[str, Any]:
+        if cfg.auth_mode == "jwt":
+            presented = request.headers.get("X-Admin-Key", "").strip()
+            if not cfg.admin_api_key or not presented or not hmac.compare_digest(presented, cfg.admin_api_key):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Valid X-Admin-Key required to mint JWT tokens in AUTH_MODE=jwt.",
+                )
+        token = issue_hs256_jwt(
+            secret=cfg.jwt_secret,
+            subject=body.actor.strip(),
+            role=body.role,
+            tenant_id=body.tenant_id.strip(),
+            ttl_seconds=cfg.jwt_ttl_seconds,
+        )
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_in": cfg.jwt_ttl_seconds,
+            "auth_mode": cfg.auth_mode,
+        }
 
     @app.get("/healthz")
     def healthz():
@@ -168,9 +300,10 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
             return JSONResponse(status_code=503, content={"status": "unhealthy", "error": str(exc)[:120]})
         return {
             "status": "ok",
-            "version": "2.0.0",
+            "version": "3.0.0",
             "database_dialect": database.engine.dialect.name,
             "retrieval_backend": "pgvector-hnsw" if database.engine.dialect.name == "postgresql" else "sqlite-cosine",
+            "auth_mode": cfg.auth_mode,
             "llm_mode": f"openai-compatible:{cfg.llm_model}" if cfg.llm_base_url else "deterministic-grounded",
         }
 
@@ -180,9 +313,9 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         quarantined = list(session.execute(select(QuarantineRecord).where(QuarantineRecord.tenant_id == actor.tenant_id)).scalars().all())
 
         auto_approved = sum(1 for c in cases if c.decision == "auto_approve")
-        open_exc = sum(1 for c in cases if c.status in ("open", "escalated"))
+        open_exc = sum(1 for c in cases if c.status in ("open", "escalated", "pending_second_approval"))
         resolved_human = sum(1 for c in cases if c.status in ("approved", "rejected", "credit_requested"))
-        total_exposure = round(sum(c.exposure_usd for c in cases if c.status in ("open", "escalated")), 2)
+        total_exposure = round(sum(c.exposure_usd for c in cases if c.status in ("open", "escalated", "pending_second_approval")), 2)
         protected = round(sum(c.exposure_usd for c in cases if c.decision == "hitl_review"), 2)
         injections = sum(1 for c in cases if c.prompt_injection_blocked)
 
@@ -248,7 +381,12 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
             if doc_ids
             else {}
         )
-        return {"items": [_serialize_case(session, c, invoices_map, vendors_map, docs_map) for c in cases]}
+        case_ids = {c.id for c in cases}
+        approvals_map: dict[str, list[CaseApproval]] = {}
+        if case_ids:
+            for ap in session.execute(select(CaseApproval).where(CaseApproval.case_id.in_(case_ids))).scalars().all():
+                approvals_map.setdefault(ap.case_id, []).append(ap)
+        return {"items": [_serialize_case(session, c, invoices_map, vendors_map, docs_map, approvals_map) for c in cases]}
 
     @app.get("/api/cases/{case_id}")
     def get_case(case_id: str, actor: ActorContext = Depends(get_actor), session: Session = Depends(get_session)) -> dict[str, Any]:
@@ -308,7 +446,7 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         actor: ActorContext = Depends(get_actor),
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
-        case, rb_log = rollback_action(session, actor, action_id, body.note)
+        case, rb_log = rollback_action(session, actor, action_id, body.note, settings=cfg)
         return {
             "case": _serialize_case(session, case),
             "rollback_action": {
@@ -491,6 +629,98 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
             min_auto_confidence=body.min_auto_confidence,
             enforce_contract_caps=body.enforce_contract_caps,
         )
+
+    @app.get("/api/policies")
+    def list_policies(
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        ensure_default_policy(session, cfg, actor.tenant_id)
+        session.commit()
+        rows = list(
+            session.execute(
+                select(PolicyVersion)
+                .where(PolicyVersion.tenant_id == actor.tenant_id)
+                .order_by(desc(PolicyVersion.version))
+            ).scalars().all()
+        )
+        return {"items": [_serialize_policy(p) for p in rows]}
+
+    @app.post("/api/policies")
+    def save_policy_draft(
+        body: PolicyVersionCreateRequest,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        pol = create_policy_draft(
+            session,
+            actor,
+            name=body.name,
+            price_tolerance_pct=body.price_tolerance_pct,
+            qty_tolerance_units=body.qty_tolerance_units,
+            auto_approve_max_usd=body.auto_approve_max_usd,
+            maker_checker_threshold_usd=body.maker_checker_threshold_usd,
+            min_auto_confidence=body.min_auto_confidence,
+            enforce_contract_caps=body.enforce_contract_caps,
+            notes=body.notes,
+        )
+        return _serialize_policy(pol)
+
+    @app.post("/api/policies/{policy_id}/promote")
+    def promote_policy(
+        policy_id: str,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        pol = promote_policy_version(session, actor, policy_id)
+        return _serialize_policy(pol)
+
+    @app.get("/api/outbox")
+    def list_outbox(
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        rows = list(
+            session.execute(
+                select(OutboxEvent)
+                .where(OutboxEvent.tenant_id == actor.tenant_id)
+                .order_by(desc(OutboxEvent.created_at))
+                .limit(100)
+            ).scalars().all()
+        )
+        return {
+            "simulated_failures_remaining": get_simulated_outage(actor.tenant_id),
+            "target_url": cfg.erp_webhook_url or "internal://erp-sandbox-webhook",
+            "items": [_serialize_outbox(e) for e in rows],
+        }
+
+    @app.post("/api/outbox/dispatch")
+    def dispatch_outbox(
+        force_due: bool = Query(True),
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        require_role(actor, "operator")
+        return process_outbox_once(session, cfg, tenant_id=actor.tenant_id, force_due=force_due)
+
+    @app.post("/api/outbox/{event_id}/retry")
+    def retry_outbox(
+        event_id: str,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        require_role(actor, "approver")
+        ev = retry_outbox_event(session, actor.tenant_id, event_id)
+        return _serialize_outbox(ev)
+
+    @app.post("/api/outbox/fault")
+    def set_outbox_fault(
+        body: OutboxFaultRequest,
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_role(actor, "operator")
+        remaining = set_simulated_outage(actor.tenant_id, body.fail_next_deliveries)
+        return {"simulated_failures_remaining": remaining}
 
     @app.get("/api/integrations/gateway-status")
     def gateway_status() -> dict[str, Any]:

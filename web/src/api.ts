@@ -1,9 +1,9 @@
 import type { Role } from './types';
 
-function buildHeaders(role: Role, existing?: HeadersInit, hasBody?: boolean): Headers {
+function buildHeaders(role: Role, existing?: HeadersInit, hasBody?: boolean, actorName?: string): Headers {
   const headers = new Headers(existing);
   headers.set('X-Actor-Role', role);
-  headers.set('X-Actor-Name', `${role}@acme-ops.com`);
+  headers.set('X-Actor-Name', actorName || `${role}@acme-ops.com`);
   headers.set('X-Tenant-Id', 'acme-ops');
   if (hasBody && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -14,11 +14,12 @@ function buildHeaders(role: Role, existing?: HeadersInit, hasBody?: boolean): He
 export async function apiFetch<T>(
   path: string,
   role: Role,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  actorName?: string
 ): Promise<T> {
   const res = await fetch(path, {
     ...options,
-    headers: buildHeaders(role, options.headers, Boolean(options.body)),
+    headers: buildHeaders(role, options.headers, Boolean(options.body), actorName),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));

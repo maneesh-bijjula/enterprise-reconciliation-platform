@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, RotateCcw, Sliders } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, RotateCcw, Save, Sliders } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { PolicySimulationResult, Role } from '../types';
+import type { PolicySimulationResult, PolicyVersionItem, Role } from '../types';
 
 const DEFAULTS = {
   price_tolerance_pct: 2.0,
   qty_tolerance_units: 0,
   auto_approve_max_usd: 10000,
+  maker_checker_threshold_usd: 15000,
   min_auto_confidence: 0.88,
   enforce_contract_caps: true,
 };
@@ -19,10 +20,82 @@ function fmtPct(v: number): string {
   return `${(v * 100).toFixed(1)}%`;
 }
 
-export function PolicySandbox({ role, onError }: { role: Role; onError: (msg: string) => void }) {
+export function PolicySandbox({
+  role,
+  actorName,
+  onError,
+  onNotice,
+}: {
+  role: Role;
+  actorName: string;
+  onError: (msg: string) => void;
+  onNotice: (msg: string) => void;
+}) {
   const [params, setParams] = useState(DEFAULTS);
   const [result, setResult] = useState<PolicySimulationResult | null>(null);
+  const [versions, setVersions] = useState<PolicyVersionItem[]>([]);
+  const [draftName, setDraftName] = useState('Q1 Tightened Cap Policy');
+  const [savingDraft, setSavingDraft] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const loadVersions = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ items: PolicyVersionItem[] }>('/api/policies', role, {}, actorName);
+      setVersions(res.items);
+    } catch {
+      // ignore transient load error
+    }
+  }, [actorName, role]);
+
+  useEffect(() => {
+    void loadVersions();
+  }, [loadVersions]);
+
+  const saveDraft = async () => {
+    if (savingDraft || !draftName.trim()) return;
+    setSavingDraft(true);
+    try {
+      const pol = await apiFetch<PolicyVersionItem>(
+        '/api/policies',
+        role,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: draftName.trim(),
+            price_tolerance_pct: params.price_tolerance_pct,
+            qty_tolerance_units: params.qty_tolerance_units,
+            auto_approve_max_usd: params.auto_approve_max_usd,
+            maker_checker_threshold_usd: params.maker_checker_threshold_usd,
+            min_auto_confidence: params.min_auto_confidence,
+            enforce_contract_caps: params.enforce_contract_caps,
+            notes: 'Saved from interactive Policy Sandbox.',
+          }),
+        },
+        actorName
+      );
+      onNotice(`Saved policy draft v${pol.version} (${pol.name})`);
+      await loadVersions();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to save draft');
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const promotePolicy = async (id: string) => {
+    try {
+      const pol = await apiFetch<PolicyVersionItem>(
+        `/api/policies/${id}/promote`,
+        role,
+        { method: 'POST' },
+        actorName
+      );
+      onNotice(`Promoted policy v${pol.version} (${pol.name}) to active`);
+      await loadVersions();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Promote requires admin role');
+    }
+  };
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -133,6 +206,23 @@ export function PolicySandbox({ role, onError }: { role: Role; onError: (msg: st
             />
           </label>
 
+          <label className="block space-y-1.5 text-xs">
+            <div className="flex justify-between">
+              <span className="text-slate-300">Maker-Checker 2-Person Threshold (USD)</span>
+              <span className="font-mono text-amber-300">{fmtUSD(params.maker_checker_threshold_usd)}</span>
+            </div>
+            <input
+              aria-label="Maker-checker threshold in USD"
+              type="range"
+              min={5000}
+              max={30000}
+              step={1000}
+              value={params.maker_checker_threshold_usd}
+              onChange={(e) => setParams((p) => ({ ...p, maker_checker_threshold_usd: Number(e.target.value) }))}
+              className="w-full accent-amber-400"
+            />
+          </label>
+
           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
             <span className="text-slate-200">Enforce Contract Price &amp; Freight Caps</span>
             <input
@@ -142,6 +232,25 @@ export function PolicySandbox({ role, onError }: { role: Role; onError: (msg: st
               className="h-4 w-4 accent-emerald-400"
             />
           </label>
+
+          <div className="flex gap-2 border-t border-slate-800/80 pt-3">
+            <input
+              aria-label="Policy draft name"
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              placeholder="Policy draft name"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+            />
+            <button
+              type="button"
+              disabled={savingDraft}
+              onClick={() => void saveDraft()}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" />
+              Save Draft
+            </button>
+          </div>
         </div>
 
         <div className="space-y-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-7">
@@ -238,6 +347,74 @@ export function PolicySandbox({ role, onError }: { role: Role; onError: (msg: st
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      {/* Policy-as-Code Version Registry */}
+      <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Policy-as-Code Versions</h3>
+            <p className="text-xs text-slate-400">
+              Save drafts as <span className="font-mono">approver</span>, promote or roll back active versions as <span className="font-mono">admin</span>.
+            </p>
+          </div>
+        </div>
+        <div className="overflow-x-auto rounded-xl border border-slate-800">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950 text-[11px] text-slate-400">
+              <tr>
+                <th className="px-3 py-2">Version</th>
+                <th className="px-3 py-2">Name</th>
+                <th className="px-3 py-2">Status</th>
+                <th className="px-3 py-2">Price Tol.</th>
+                <th className="px-3 py-2">Auto Cap</th>
+                <th className="px-3 py-2">Maker-Checker</th>
+                <th className="px-3 py-2">Caps</th>
+                <th className="px-3 py-2"></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+              {versions.map((v) => (
+                <tr key={v.id}>
+                  <td className="px-3 py-2 text-white">v{v.version}</td>
+                  <td className="px-3 py-2 font-sans text-slate-200">{v.name}</td>
+                  <td className="px-3 py-2">
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] ${
+                        v.status === 'active'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : v.status === 'draft'
+                            ? 'bg-sky-500/15 text-sky-300'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {v.status}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-slate-300">{v.price_tolerance_pct.toFixed(1)}%</td>
+                  <td className="px-3 py-2 text-slate-300">{fmtUSD(v.auto_approve_max_usd)}</td>
+                  <td className="px-3 py-2 text-amber-300">{fmtUSD(v.maker_checker_threshold_usd)}</td>
+                  <td className="px-3 py-2 text-slate-300">{v.enforce_contract_caps ? 'ON' : 'OFF'}</td>
+                  <td className="px-3 py-2 text-right">
+                    {v.status === 'active' ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3" /> Active
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void promotePolicy(v.id)}
+                        className="cursor-pointer rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20"
+                      >
+                        {v.status === 'archived' ? 'Rollback' : 'Promote'}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 
+from app.auth import verify_hs256_jwt
+
 ROLE_HIERARCHY = {
     "operator": 1,
     "approver": 2,
@@ -27,9 +29,45 @@ class ActorContext:
     actor: str
     role: str
     tenant_id: str
+    auth_source: str = "header"
 
 
-def extract_actor(request: Request, admin_api_key: str) -> ActorContext:
+def extract_actor(
+    request: Request,
+    admin_api_key: str,
+    auth_mode: str = "demo",
+    jwt_secret: str = "",
+) -> ActorContext:
+    auth = request.headers.get("Authorization", "").strip()
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+    # Strict HS256 JWT enforcement when AUTH_MODE=jwt (ignores client X-Actor-Role / X-Tenant-Id headers).
+    if auth_mode == "jwt":
+        if not bearer or not jwt_secret:
+            raise HTTPException(status_code=401, detail="Valid Bearer JWT required in AUTH_MODE=jwt")
+        try:
+            claims = verify_hs256_jwt(jwt_secret, bearer)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        role = str(claims["role"]).lower()
+        if role not in ROLE_HIERARCHY:
+            raise HTTPException(status_code=403, detail=f"Invalid role claim '{role}'")
+        tenant_id = re.sub(r"[^a-zA-Z0-9._-]", "", str(claims["tenant_id"]))[:64] or "acme-ops"
+        actor = str(claims["sub"]).strip()[:120]
+        return ActorContext(actor=actor, role=role, tenant_id=tenant_id, auth_source="jwt")
+
+    # Even in demo mode, if a 3-segment Bearer JWT is supplied, verify it and trust its claims only.
+    if bearer and bearer.count(".") == 2 and jwt_secret:
+        try:
+            claims = verify_hs256_jwt(jwt_secret, bearer)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        role = str(claims["role"]).lower()
+        if role in ROLE_HIERARCHY:
+            tenant_id = re.sub(r"[^a-zA-Z0-9._-]", "", str(claims["tenant_id"]))[:64] or "acme-ops"
+            actor = str(claims["sub"]).strip()[:120]
+            return ActorContext(actor=actor, role=role, tenant_id=tenant_id, auth_source="jwt")
+
     raw_role = request.headers.get("X-Actor-Role", "operator").strip().lower()
     if raw_role not in ROLE_HIERARCHY:
         raw_role = "operator"
@@ -39,14 +77,11 @@ def extract_actor(request: Request, admin_api_key: str) -> ActorContext:
     tenant_id = re.sub(r"[^a-zA-Z0-9._-]", "", raw_tenant)[:64] or "acme-ops"
 
     if admin_api_key:
-        presented = request.headers.get("X-Admin-Key", "").strip()
-        auth = request.headers.get("Authorization", "").strip()
-        if not presented and auth.lower().startswith("bearer "):
-            presented = auth[7:].strip()
+        presented = request.headers.get("X-Admin-Key", "").strip() or bearer
         if not presented or not hmac.compare_digest(presented, admin_api_key):
             raise HTTPException(status_code=401, detail="Valid admin API key required")
 
-    return ActorContext(actor=actor, role=raw_role, tenant_id=tenant_id)
+    return ActorContext(actor=actor, role=raw_role, tenant_id=tenant_id, auth_source="header")
 
 
 def require_role(ctx: ActorContext, minimum_role: str) -> None:
