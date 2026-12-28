@@ -6,9 +6,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+import httpx
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
@@ -17,7 +18,12 @@ from app.actions import execute_case_action, rollback_action
 from app.config import Settings, load_settings
 from app.db import Database
 from app.eval_runner import run_eval_suite
-from app.ingestion import ingest_po_csv, ingest_single_invoice
+from app.ingestion import (
+    dismiss_quarantine_record,
+    ingest_po_csv,
+    ingest_single_invoice,
+    replay_quarantine_record,
+)
 from app.models import (
     ActionLog,
     ContractClause,
@@ -31,7 +37,19 @@ from app.models import (
     Shipment,
     Vendor,
 )
-from app.schemas import ActionRequest, RawInvoiceIngestRequest, RollbackRequest, SchemaDriftBatchRequest
+from app.pdf_parser import MAX_PDF_BYTES, build_sample_invoice_pdf, parse_invoice_pdf
+from app.policy_sim import simulate_policy
+from app.retrieval import search_knowledge
+from app.schemas import (
+    ActionRequest,
+    InvoiceLineInput,
+    PolicySimulateRequest,
+    QuarantineDismissRequest,
+    QuarantineReplayRequest,
+    RawInvoiceIngestRequest,
+    RollbackRequest,
+    SchemaDriftBatchRequest,
+)
 from app.security import ActorContext, extract_actor, require_role
 from app.seed import SAMPLE_DRIFT_CSV, seed_demo_data
 
@@ -115,7 +133,7 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
     async def lifespan(_app: FastAPI):
         yield
 
-    app = FastAPI(title="Enterprise Reconciliation Platform", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Enterprise Reconciliation Platform", version="2.0.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.db = database
 
@@ -150,7 +168,9 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
             return JSONResponse(status_code=503, content={"status": "unhealthy", "error": str(exc)[:120]})
         return {
             "status": "ok",
+            "version": "2.0.0",
             "database_dialect": database.engine.dialect.name,
+            "retrieval_backend": "pgvector-hnsw" if database.engine.dialect.name == "postgresql" else "sqlite-cosine",
             "llm_mode": f"openai-compatible:{cfg.llm_model}" if cfg.llm_base_url else "deterministic-grounded",
         }
 
@@ -237,7 +257,25 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         ).scalar_one_or_none()
         if case is None:
             raise HTTPException(status_code=404, detail="Case not found")
-        return _serialize_case(session, case)
+        payload = _serialize_case(session, case)
+        inv = session.get(Invoice, case.invoice_id)
+        query_text = " ".join(
+            [
+                " ".join(case.exception_codes or []),
+                case.summary,
+                " ".join(ln.get("sku", "") for ln in (case.evidence_diff or {}).get("lines", [])),
+            ]
+        )
+        payload["similar_context"] = search_knowledge(
+            session,
+            cfg,
+            tenant_id=actor.tenant_id,
+            query=query_text,
+            vendor_id=inv.vendor_id if inv else None,
+            top_k=4,
+            exclude_source_id=case.id,
+        )
+        return payload
 
     @app.post("/api/cases/{case_id}/actions")
     def act_on_case(
@@ -247,7 +285,7 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         session: Session = Depends(get_session),
     ) -> dict[str, Any]:
         case, log, replayed = execute_case_action(
-            session, actor, case_id, body.action, body.idempotency_key, body.note
+            session, actor, case_id, body.action, body.idempotency_key, body.note, settings=cfg
         )
         return {
             "replayed_idempotent": replayed,
@@ -318,11 +356,170 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
                     "reason": q.reason,
                     "raw_payload": q.raw_payload,
                     "resolved": q.resolved,
+                    "resolution_note": q.resolution_note,
+                    "resolved_by": q.resolved_by,
                     "created_at": q.created_at.isoformat() if q.created_at else "",
                 }
                 for q in quarantined
             ],
             "sample_drift_csv": SAMPLE_DRIFT_CSV,
+        }
+
+    @app.post("/api/ingest/quarantine/{record_id}/replay")
+    def replay_quarantine(
+        record_id: str,
+        body: QuarantineReplayRequest,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        require_role(actor, "operator")
+        qr, po = replay_quarantine_record(session, actor, record_id, body.payload, body.note)
+        return {
+            "quarantine_id": qr.id,
+            "resolved": qr.resolved,
+            "po_number": po.po_number,
+            "po_total_usd": po.total_usd,
+            "resolution_note": qr.resolution_note,
+        }
+
+    @app.post("/api/ingest/quarantine/{record_id}/dismiss")
+    def dismiss_quarantine(
+        record_id: str,
+        body: QuarantineDismissRequest,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        require_role(actor, "operator")
+        qr = dismiss_quarantine_record(session, actor, record_id, body.note)
+        return {
+            "quarantine_id": qr.id,
+            "resolved": qr.resolved,
+            "resolution_note": qr.resolution_note,
+        }
+
+    @app.get("/api/ingest/sample.pdf")
+    def download_sample_pdf(variant: str = Query("variance")):
+        filename, pdf_bytes = build_sample_invoice_pdf(variant)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+
+    @app.post("/api/ingest/pdf")
+    async def upload_pdf_invoice(
+        file: UploadFile = File(...),
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        require_role(actor, "operator")
+        raw = await file.read(MAX_PDF_BYTES + 1)
+        filename = (file.filename or "uploaded_invoice.pdf")[:200]
+        try:
+            parsed = parse_invoice_pdf(raw, fallback_filename=filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        req = RawInvoiceIngestRequest(
+            filename=filename,
+            invoice_number=parsed.invoice_number,
+            po_number=parsed.po_number,
+            vendor_name=parsed.vendor_name,
+            invoice_date=parsed.invoice_date,
+            subtotal_usd=parsed.subtotal_usd,
+            tax_usd=parsed.tax_usd,
+            freight_usd=parsed.freight_usd,
+            total_usd=parsed.total_usd,
+            lines=[
+                InvoiceLineInput(
+                    sku=ln["sku"],
+                    description=ln["description"],
+                    quantity=ln["quantity"],
+                    unit_price=ln["unit_price"],
+                )
+                for ln in parsed.lines
+            ],
+            evidence_text=parsed.raw_text,
+            evidence_title=f"PDF Text — {filename}",
+        )
+        inv, case = ingest_single_invoice(session, cfg, actor, req)
+        return {
+            "invoice_id": inv.id,
+            "parsed": {
+                "filename": filename,
+                "page_count": parsed.page_count,
+                "invoice_number": parsed.invoice_number,
+                "po_number": parsed.po_number,
+                "vendor_name": parsed.vendor_name,
+                "line_count": len(parsed.lines),
+                "total_usd": parsed.total_usd,
+            },
+            "case": _serialize_case(session, case),
+        }
+
+    @app.get("/api/search/knowledge")
+    def search_kb(
+        q: str = Query(..., min_length=1, max_length=500),
+        vendor_id: str | None = Query(None),
+        chunk_type: str | None = Query(None),
+        top_k: int = Query(5, ge=1, le=20),
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        return search_knowledge(
+            session,
+            cfg,
+            tenant_id=actor.tenant_id,
+            query=q,
+            vendor_id=vendor_id or None,
+            chunk_type=chunk_type or None,
+            top_k=top_k,
+        )
+
+    @app.post("/api/policy/simulate")
+    def policy_simulate(
+        body: PolicySimulateRequest,
+        actor: ActorContext = Depends(get_actor),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        return simulate_policy(
+            session,
+            tenant_id=actor.tenant_id,
+            price_tolerance_pct=body.price_tolerance_pct,
+            qty_tolerance_units=body.qty_tolerance_units,
+            auto_approve_max_usd=body.auto_approve_max_usd,
+            min_auto_confidence=body.min_auto_confidence,
+            enforce_contract_caps=body.enforce_contract_caps,
+        )
+
+    @app.get("/api/integrations/gateway-status")
+    def gateway_status() -> dict[str, Any]:
+        base = cfg.llm_base_url
+        retrieval_backend = "pgvector-hnsw" if database.engine.dialect.name == "postgresql" else "sqlite-cosine"
+        if not base:
+            return {
+                "gateway_configured": False,
+                "gateway_url": "",
+                "reachable": False,
+                "llm_model": "deterministic-grounded",
+                "embedding_model": "hash-trigram-128d",
+                "retrieval_backend": retrieval_backend,
+            }
+        root = base[:-3] if base.endswith("/v1") else base
+        reachable = False
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                r = client.get(f"{root}/healthz")
+                reachable = r.status_code == 200
+        except Exception:
+            reachable = False
+        return {
+            "gateway_configured": True,
+            "gateway_url": base,
+            "reachable": reachable,
+            "llm_model": cfg.llm_model,
+            "embedding_model": cfg.llm_embedding_model or "hash-trigram-128d",
+            "retrieval_backend": retrieval_backend,
         }
 
     @app.post("/api/ingest/csv")

@@ -50,6 +50,20 @@ def init_schema(engine: Engine) -> None:
         with engine.begin() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE knowledge_chunks "
+                    "ADD COLUMN IF NOT EXISTS embedding_vec vector(128)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_knowledge_chunks_vec_hnsw "
+                    "ON knowledge_chunks USING hnsw (embedding_vec vector_cosine_ops)"
+                )
+            )
 
 
 class Database:

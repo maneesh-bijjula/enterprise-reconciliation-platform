@@ -27,6 +27,25 @@ export async function apiFetch<T>(
   return res.json() as Promise<T>;
 }
 
+export async function apiUploadFile<T>(
+  path: string,
+  role: Role,
+  file: File
+): Promise<T> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: buildHeaders(role),
+    body: form,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(body?.detail || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
 export async function apiDownload(path: string, role: Role, filename: string): Promise<void> {
   const res = await fetch(path, { headers: buildHeaders(role) });
   if (!res.ok) {

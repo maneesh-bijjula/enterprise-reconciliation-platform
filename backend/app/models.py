@@ -214,6 +214,8 @@ class QuarantineRecord(Base):
     reason: Mapped[str] = mapped_column(Text)
     raw_payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+    resolution_note: Mapped[str] = mapped_column(Text, default="")
+    resolved_by: Mapped[str] = mapped_column(String(128), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -283,4 +285,21 @@ class EvalRun(Base):
     estimated_hours_saved: Mapped[float] = mapped_column(Float, default=0.0)
     dollars_protected: Mapped[float] = mapped_column(Float, default=0.0)
     case_results: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class KnowledgeChunk(Base):
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (UniqueConstraint("tenant_id", "chunk_type", "source_id", name="uq_kc_tenant_type_src"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, default="acme-ops")
+    chunk_type: Mapped[str] = mapped_column(String(32), index=True)  # contract_clause, resolved_case
+    source_id: Mapped[str] = mapped_column(String(64), index=True)
+    vendor_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    source_doc: Mapped[str] = mapped_column(String(200), default="")
+    embedding_json: Mapped[list[float]] = mapped_column(JSON, default=list)
+    embedding_model: Mapped[str] = mapped_column(String(64), default="hash-trigram-128d")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

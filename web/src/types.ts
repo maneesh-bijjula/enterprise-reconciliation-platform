@@ -111,7 +111,72 @@ export interface QuarantineRecord {
   reason: string;
   raw_payload: Record<string, unknown>;
   resolved: boolean;
+  resolution_note?: string;
+  resolved_by?: string;
   created_at: string;
+}
+
+export interface KnowledgeMatch {
+  id: string;
+  chunk_type: 'contract_clause' | 'resolved_case' | string;
+  source_id: string;
+  vendor_id: string | null;
+  title: string;
+  content: string;
+  source_doc: string;
+  embedding_model: string;
+  similarity: number;
+}
+
+export interface KnowledgeSearchResult {
+  backend: string;
+  embedding_model: string;
+  items: KnowledgeMatch[];
+}
+
+export interface GatewayStatus {
+  gateway_configured: boolean;
+  gateway_url: string;
+  reachable: boolean;
+  llm_model: string;
+  embedding_model: string;
+  retrieval_backend: string;
+}
+
+export interface PolicyMetrics {
+  total_cases: number;
+  auto_approved: number;
+  hitl_review: number;
+  auto_resolution_rate: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  false_approval_rate: number;
+  dollars_at_risk_leaked: number;
+  estimated_hours_saved: number;
+}
+
+export interface PolicySimulationResult {
+  thresholds: {
+    price_tolerance_pct: number;
+    qty_tolerance_units: number;
+    auto_approve_max_usd: number;
+    min_auto_confidence: number;
+    enforce_contract_caps: boolean;
+  };
+  baseline: PolicyMetrics;
+  simulated: PolicyMetrics;
+  deltas: Array<{
+    case_id: string;
+    invoice_number: string;
+    baseline_decision: string;
+    simulated_decision: string;
+    change_type: 'leaked_exception' | 'newly_auto_approved' | 'newly_flagged' | string;
+    exposure_usd: number;
+    invoice_total_usd: number;
+    baseline_codes: string[];
+    simulated_codes: string[];
+  }>;
 }
 
 export interface OntologyData {
