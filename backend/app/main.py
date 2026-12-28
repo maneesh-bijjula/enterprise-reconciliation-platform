@@ -8,9 +8,9 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 
 from app.actions import execute_case_action, rollback_action
@@ -36,10 +36,31 @@ from app.security import ActorContext, extract_actor, require_role
 from app.seed import SAMPLE_DRIFT_CSV, seed_demo_data
 
 
-def _serialize_case(session: Session, c: ExceptionCase) -> dict[str, Any]:
-    inv = session.get(Invoice, c.invoice_id)
-    vendor = session.get(Vendor, inv.vendor_id) if (inv and inv.vendor_id) else None
-    doc = session.get(EvidenceDoc, inv.evidence_doc_id) if (inv and inv.evidence_doc_id) else None
+def _csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection on untrusted string cells."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
+def _serialize_case(
+    session: Session,
+    c: ExceptionCase,
+    invoices_map: dict[str, Invoice] | None = None,
+    vendors_map: dict[str, Vendor] | None = None,
+    docs_map: dict[str, EvidenceDoc] | None = None,
+) -> dict[str, Any]:
+    inv = invoices_map.get(c.invoice_id) if invoices_map is not None else session.get(Invoice, c.invoice_id)
+    vendor = (
+        vendors_map.get(inv.vendor_id)
+        if (inv and inv.vendor_id and vendors_map is not None)
+        else (session.get(Vendor, inv.vendor_id) if (inv and inv.vendor_id) else None)
+    )
+    doc = (
+        docs_map.get(inv.evidence_doc_id)
+        if (inv and inv.evidence_doc_id and docs_map is not None)
+        else (session.get(EvidenceDoc, inv.evidence_doc_id) if (inv and inv.evidence_doc_id) else None)
+    )
     return {
         "id": c.id,
         "invoice_id": c.invoice_id,
@@ -112,8 +133,21 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
     def get_actor(request: Request) -> ActorContext:
         return extract_actor(request, cfg.admin_api_key)
 
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
+
     @app.get("/healthz")
-    def healthz() -> dict[str, Any]:
+    def healthz():
+        try:
+            with database.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception as exc:
+            return JSONResponse(status_code=503, content={"status": "unhealthy", "error": str(exc)[:120]})
         return {
             "status": "ok",
             "database_dialect": database.engine.dialect.name,
@@ -167,7 +201,34 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         if severity and severity != "all":
             stmt = stmt.where(ExceptionCase.severity == severity)
         cases = list(session.execute(stmt).scalars().all())
-        return {"items": [_serialize_case(session, c) for c in cases]}
+        inv_ids = {c.invoice_id for c in cases}
+        invoices_map = (
+            {
+                inv.id: inv
+                for inv in session.execute(select(Invoice).where(Invoice.id.in_(inv_ids))).scalars().all()
+            }
+            if inv_ids
+            else {}
+        )
+        vendor_ids = {inv.vendor_id for inv in invoices_map.values() if inv.vendor_id}
+        vendors_map = (
+            {
+                v.id: v
+                for v in session.execute(select(Vendor).where(Vendor.id.in_(vendor_ids))).scalars().all()
+            }
+            if vendor_ids
+            else {}
+        )
+        doc_ids = {inv.evidence_doc_id for inv in invoices_map.values() if inv.evidence_doc_id}
+        docs_map = (
+            {
+                d.id: d
+                for d in session.execute(select(EvidenceDoc).where(EvidenceDoc.id.in_(doc_ids))).scalars().all()
+            }
+            if doc_ids
+            else {}
+        )
+        return {"items": [_serialize_case(session, c, invoices_map, vendors_map, docs_map) for c in cases]}
 
     @app.get("/api/cases/{case_id}")
     def get_case(case_id: str, actor: ActorContext = Depends(get_actor), session: Session = Depends(get_session)) -> dict[str, Any]:
@@ -456,17 +517,17 @@ def create_app(settings: Settings | None = None, auto_seed: bool = True) -> Fast
         writer.writerow(["id", "created_at", "actor", "role", "action_type", "case_id", "previous_status", "new_status", "external_ref", "rolled_back", "note"])
         for lg in logs:
             writer.writerow([
-                lg.id,
-                lg.created_at.isoformat() if lg.created_at else "",
-                lg.actor,
-                lg.actor_role,
-                lg.action_type,
-                lg.case_id or "",
-                lg.previous_status,
-                lg.new_status,
-                lg.external_ref,
+                _csv_cell(lg.id),
+                _csv_cell(lg.created_at.isoformat() if lg.created_at else ""),
+                _csv_cell(lg.actor),
+                _csv_cell(lg.actor_role),
+                _csv_cell(lg.action_type),
+                _csv_cell(lg.case_id or ""),
+                _csv_cell(lg.previous_status),
+                _csv_cell(lg.new_status),
+                _csv_cell(lg.external_ref),
                 lg.rolled_back,
-                lg.note,
+                _csv_cell(lg.note),
             ])
         buf.seek(0)
         return StreamingResponse(

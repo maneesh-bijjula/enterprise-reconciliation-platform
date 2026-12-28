@@ -182,3 +182,141 @@ def test_audit_csv_export(tmp_path):
     assert resp.status_code == 200
     assert "text/csv" in resp.headers["content-type"]
     assert "action_type" in resp.text
+
+
+def test_security_headers_and_csv_formula_neutralization(tmp_path):
+    client = make_client(tmp_path)
+    health = client.get("/healthz")
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
+
+    cases = client.get("/api/cases?status=open").json()["items"]
+    target = next(c for c in cases if not c["prompt_injection_blocked"])
+    res = client.post(
+        f"/api/cases/{target['id']}/actions",
+        headers={"X-Actor-Role": "approver"},
+        json={"action": "reject", "idempotency_key": "idem-csv-safe", "note": "=CMD|' /C calc'!A0"},
+    )
+    assert res.status_code == 200
+    exported = client.get("/api/export/audit.csv").text
+    assert "'=CMD|' /C calc'!A0" in exported
+
+
+def test_idempotency_conflict_and_cross_tenant_scoping(tmp_path):
+    client = make_client(tmp_path)
+    cases = client.get("/api/cases?status=open").json()["items"]
+    c1, c2 = [c for c in cases if not c["prompt_injection_blocked"]][:2]
+
+    r1 = client.post(
+        f"/api/cases/{c1['id']}/actions",
+        headers={"X-Actor-Role": "approver", "X-Tenant-Id": "acme-ops"},
+        json={"action": "reject", "idempotency_key": "shared-idem-key"},
+    )
+    assert r1.status_code == 200
+
+    # Reusing the same idempotency_key on a different case must return 409 Conflict.
+    r_conflict = client.post(
+        f"/api/cases/{c2['id']}/actions",
+        headers={"X-Actor-Role": "approver", "X-Tenant-Id": "acme-ops"},
+        json={"action": "reject", "idempotency_key": "shared-idem-key"},
+    )
+    assert r_conflict.status_code == 409
+
+    # Reusing the same key in another tenant must not collide with acme-ops.
+    from app.seed import seed_demo_data
+
+    with client.app.state.db.session() as sess:
+        assert seed_demo_data(sess, client.app.state.settings, tenant_id="beta-corp") is True
+
+    beta_cases = client.get("/api/cases?status=open", headers={"X-Tenant-Id": "beta-corp"}).json()["items"]
+    bc = next(c for c in beta_cases if not c["prompt_injection_blocked"])
+    r_beta = client.post(
+        f"/api/cases/{bc['id']}/actions",
+        headers={"X-Actor-Role": "approver", "X-Tenant-Id": "beta-corp"},
+        json={"action": "reject", "idempotency_key": "shared-idem-key"},
+    )
+    assert r_beta.status_code == 200
+
+
+def test_rollback_injection_case_requires_admin(tmp_path):
+    client = make_client(tmp_path)
+    cases = client.get("/api/cases?status=open").json()["items"]
+    inj = next(c for c in cases if c["prompt_injection_blocked"])
+
+    r_admin = client.post(
+        f"/api/cases/{inj['id']}/actions",
+        headers={"X-Actor-Role": "admin"},
+        json={"action": "reject", "idempotency_key": "idem-inj-rb-1"},
+    )
+    assert r_admin.status_code == 200
+    action_id = r_admin.json()["action"]["id"]
+
+    # Approver must not revert an admin action on a prompt-injection-flagged invoice.
+    r_appr_rb = client.post(
+        f"/api/actions/{action_id}/rollback",
+        headers={"X-Actor-Role": "approver"},
+        json={"note": "Attempted bypass"},
+    )
+    assert r_appr_rb.status_code == 403
+
+    r_admin_rb = client.post(
+        f"/api/actions/{action_id}/rollback",
+        headers={"X-Actor-Role": "admin"},
+        json={"note": "Legitimate admin revert"},
+    )
+    assert r_admin_rb.status_code == 200
+    assert r_admin_rb.json()["case"]["status"] == "open"
+
+
+def test_validation_rejects_negative_amounts_and_handles_csv_bom_and_conflicts(tmp_path):
+    client = make_client(tmp_path)
+    bad = client.post(
+        "/api/ingest/invoice",
+        json={
+            "invoice_number": "INV-NEG-1",
+            "vendor_name": "Apex Logistics",
+            "total_usd": -100.0,
+            "lines": [{"sku": "FRT-PALLET", "quantity": 1, "unit_price": 10.0}],
+        },
+    )
+    assert bad.status_code == 422
+
+    # UTF-8 BOM + conflicting vendor on same PO + NaN price + duplicate header alias.
+    csv_text = (
+        "\ufeffPO_NO,po_number,VND_NM,ITEM_CODE,ORD_QTY,UNIT_COST\n"
+        "PO-8801,,Apex Logistics,SKU-1,5,10.00\n"
+        "PO-8801,,Northstar Semi,SKU-2,2,15.00\n"
+        "PO-8802,,Apex Logistics,SKU-3,3,NaN\n"
+    )
+    resp = client.post("/api/ingest/csv", json={"filename": "bom_conflict.csv", "csv_text": csv_text})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ingested_rows"] == 1
+    assert body["quarantined_rows"] == 2
+    assert "po_number" in body["schema_drift"]["duplicate_aliases"]
+
+
+def test_parse_fenced_llm_json_and_subtotal_mismatch(tmp_path):
+    from app.extraction import _parse_json_object
+
+    parsed = _parse_json_object('```json\n{"claimed_freight_usd": 450, "quotes": ["ok"]}\n```')
+    assert parsed["claimed_freight_usd"] == 450
+
+    client = make_client(tmp_path)
+    resp = client.post(
+        "/api/ingest/invoice",
+        json={
+            "invoice_number": "INV-SUB-TAMPER",
+            "po_number": "PO-4001",
+            "vendor_name": "Apex Logistics",
+            "subtotal_usd": 1000.0,
+            "tax_usd": 0.0,
+            "freight_usd": 220.0,
+            "total_usd": 1220.0,
+            "lines": [{"sku": "FRT-PALLET", "quantity": 12, "unit_price": 145.0}],
+        },
+    )
+    assert resp.status_code == 200
+    case = resp.json()["case"]
+    assert "TOTAL_MISMATCH" in case["exception_codes"]
+    assert case["decision"] == "hitl_review"

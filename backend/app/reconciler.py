@@ -109,40 +109,47 @@ def reconcile_invoice(
     ).scalars().all()
 
     base_num = _base_invoice_number(invoice.invoice_number)
+    inv_num_upper = invoice.invoice_number.strip().upper()
+    exact_dup: Invoice | None = None
+    near_dup: Invoice | None = None
     for prior in prior_invoices:
         same_vendor = invoice.vendor_id is not None and prior.vendor_id == invoice.vendor_id
-        if same_vendor and prior.invoice_number.strip().upper() == invoice.invoice_number.strip().upper():
-            if "DUPLICATE_INVOICE" not in codes:
-                codes.append("DUPLICATE_INVOICE")
-                exposure += invoice.total_usd
-                citations.append(
-                    {
-                        "source": "ontology.invoices",
-                        "quote": f"Exact invoice number match with {prior.invoice_number} (${prior.total_usd:,.2f}, status={prior.status}).",
-                        "relevance": "duplicate_detection",
-                        "grounded": True,
-                    }
-                )
+        if not same_vendor:
+            continue
+        if prior.invoice_number.strip().upper() == inv_num_upper:
+            exact_dup = prior
             break
         if (
-            same_vendor
+            near_dup is None
             and prior.po_number
-            and prior.po_number == invoice.po_number
+            and prior.po_number.strip().upper() == invoice.po_number.strip().upper()
             and abs(prior.total_usd - invoice.total_usd) < 0.01
             and (_base_invoice_number(prior.invoice_number) == base_num or extraction.mentions_resubmission)
         ):
-            if "NEAR_DUPLICATE_INVOICE" not in codes:
-                codes.append("NEAR_DUPLICATE_INVOICE")
-                exposure += invoice.total_usd
-                citations.append(
-                    {
-                        "source": "ontology.invoices",
-                        "quote": f"Near-duplicate of {prior.invoice_number} on PO {prior.po_number} for ${prior.total_usd:,.2f}.",
-                        "relevance": "near_duplicate_detection",
-                        "grounded": True,
-                    }
-                )
-            break
+            near_dup = prior
+
+    if exact_dup is not None:
+        codes.append("DUPLICATE_INVOICE")
+        exposure += invoice.total_usd
+        citations.append(
+            {
+                "source": "ontology.invoices",
+                "quote": f"Exact invoice number match with {exact_dup.invoice_number} (${exact_dup.total_usd:,.2f}, status={exact_dup.status}).",
+                "relevance": "duplicate_detection",
+                "grounded": True,
+            }
+        )
+    elif near_dup is not None:
+        codes.append("NEAR_DUPLICATE_INVOICE")
+        exposure += invoice.total_usd
+        citations.append(
+            {
+                "source": "ontology.invoices",
+                "quote": f"Near-duplicate of {near_dup.invoice_number} on PO {near_dup.po_number} for ${near_dup.total_usd:,.2f}.",
+                "relevance": "near_duplicate_detection",
+                "grounded": True,
+            }
+        )
 
     # 4. Purchase Order lookup.
     po: PurchaseOrder | None = None
@@ -196,8 +203,9 @@ def reconcile_invoice(
     received_by_sku: dict[str, int] = {}
     for ship in delivered_shipments:
         for sl in ship.lines:
+            sku_key = sl.sku.strip().upper()
             net = max(0, sl.received_qty - sl.damaged_qty)
-            received_by_sku[sl.sku] = received_by_sku.get(sl.sku, 0) + net
+            received_by_sku[sku_key] = received_by_sku.get(sku_key, 0) + net
 
     # Load vendor contract clauses.
     clauses: list[ContractClause] = []
@@ -211,19 +219,20 @@ def reconcile_invoice(
             ).scalars().all()
         )
 
-    po_lines_by_sku = {pl.sku: pl for pl in po.lines} if po else {}
+    po_lines_by_sku = {pl.sku.strip().upper(): pl for pl in po.lines} if po else {}
     computed_subtotal = 0.0
     total_qty_all_lines = 0
 
     for il in invoice.lines:
+        sku_key = il.sku.strip().upper()
         line_total = round(il.quantity * il.unit_price, 2)
         computed_subtotal += line_total
         total_qty_all_lines += il.quantity
 
-        po_line = po_lines_by_sku.get(il.sku)
+        po_line = po_lines_by_sku.get(sku_key)
         po_price = po_line.unit_price if po_line else None
         po_qty = po_line.quantity if po_line else None
-        recv_qty = received_by_sku.get(il.sku, 0) if delivered_shipments else None
+        recv_qty = received_by_sku.get(sku_key, 0) if delivered_shipments else None
 
         flags: list[str] = []
         if po_line is not None:
@@ -266,7 +275,7 @@ def reconcile_invoice(
 
         # Contract price-cap clause check.
         for cl in clauses:
-            if cl.clause_type == "price_cap" and cl.sku == il.sku and cl.max_unit_price is not None:
+            if cl.clause_type == "price_cap" and cl.sku and cl.sku.strip().upper() == sku_key and cl.max_unit_price is not None:
                 if il.unit_price > cl.max_unit_price + 0.005:
                     if "PRICE_VARIANCE" not in codes:
                         codes.append("PRICE_VARIANCE")
@@ -326,7 +335,33 @@ def reconcile_invoice(
                     }
                 )
 
-    # 7. Arithmetic integrity check (subtotal + tax + freight == total).
+    # 7. Arithmetic integrity check (line sum == subtotal; subtotal + tax + freight == total).
+    if po is not None and not invoice.lines:
+        exposure = max(exposure, invoice.total_usd)
+        if "TOTAL_MISMATCH" not in codes:
+            codes.append("TOTAL_MISMATCH")
+        citations.append(
+            {
+                "source": f"invoice:{invoice.invoice_number}",
+                "quote": "Invoice references a PO but contains zero line items for 3-way verification.",
+                "relevance": "arithmetic_check",
+                "grounded": True,
+            }
+        )
+    elif invoice.lines and abs(round(computed_subtotal, 2) - invoice.subtotal_usd) > 1.00:
+        line_gap = abs(round(computed_subtotal, 2) - invoice.subtotal_usd)
+        exposure += line_gap
+        if "TOTAL_MISMATCH" not in codes:
+            codes.append("TOTAL_MISMATCH")
+        citations.append(
+            {
+                "source": f"invoice:{invoice.invoice_number}",
+                "quote": f"Header subtotal ${invoice.subtotal_usd:,.2f} != sum of line items (${computed_subtotal:,.2f}).",
+                "relevance": "arithmetic_check",
+                "grounded": True,
+            }
+        )
+
     expected_total = round(invoice.subtotal_usd + invoice.tax_usd + invoice.freight_usd, 2)
     if abs(expected_total - invoice.total_usd) > 1.00:
         exposure += abs(expected_total - invoice.total_usd)
@@ -340,6 +375,8 @@ def reconcile_invoice(
                 "grounded": True,
             }
         )
+
+    exposure = max(0.0, exposure)
 
     # 8. High-value policy gate (clean matches above threshold still require human Approver sign-off).
     if not codes and invoice.total_usd > settings.auto_approve_max_usd:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -131,6 +132,33 @@ def _deterministic_extract(text: str, source_label: str, t0: float) -> Extractio
     )
 
 
+def _parse_json_object(raw_content: str) -> dict[str, Any]:
+    text = raw_content.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+        text = re.sub(r"\s*```$", "", text)
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response JSON must be an object")
+    return parsed
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) and f >= 0 else None
+
+
+def _non_neg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def extract_evidence(settings: Settings, text: str, source_label: str) -> ExtractionResult:
     """Extract structured facts & verbatim citations from untrusted vendor PDF/email text.
 
@@ -175,16 +203,18 @@ def extract_evidence(settings: Settings, text: str, source_label: str) -> Extrac
             resp.raise_for_status()
             data = resp.json()
             raw_content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(raw_content)
+            parsed = _parse_json_object(raw_content)
 
         usage = data.get("usage", {})
-        pt = int(usage.get("prompt_tokens", 200))
-        ct = int(usage.get("completion_tokens", 80))
+        pt = _non_neg_int(usage.get("prompt_tokens", 200))
+        ct = _non_neg_int(usage.get("completion_tokens", 80))
         cost = round((pt / 1000.0) * 0.00015 + (ct / 1000.0) * 0.0006, 6)
 
         # Verify every quote is verbatim inside the original document (grounding check).
+        raw_quotes = parsed.get("quotes")
+        quote_items = raw_quotes if isinstance(raw_quotes, list) else []
         citations: list[Citation] = []
-        for q in parsed.get("quotes", [])[:5]:
+        for q in quote_items[:5]:
             if isinstance(q, str) and q.strip():
                 citations.append(
                     Citation(
@@ -214,9 +244,9 @@ def extract_evidence(settings: Settings, text: str, source_label: str) -> Extrac
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             cost_usd=cost,
             confidence=confidence,
-            claimed_discount_pct=parsed.get("claimed_discount_pct"),
-            claimed_freight_usd=parsed.get("claimed_freight_usd"),
-            mentioned_damage_units=int(parsed.get("mentioned_damage_units") or 0),
+            claimed_discount_pct=_finite_float(parsed.get("claimed_discount_pct")),
+            claimed_freight_usd=_finite_float(parsed.get("claimed_freight_usd")),
+            mentioned_damage_units=_non_neg_int(parsed.get("mentioned_damage_units")),
             mentions_resubmission=bool(parsed.get("mentions_resubmission", False)),
             injection_flagged=flagged,
             injection_findings=findings,

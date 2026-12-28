@@ -35,7 +35,8 @@ def extract_actor(request: Request, admin_api_key: str) -> ActorContext:
         raw_role = "operator"
 
     actor = request.headers.get("X-Actor-Name", f"{raw_role}@acme.com").strip()[:120] or f"{raw_role}@acme.com"
-    tenant_id = request.headers.get("X-Tenant-Id", "acme-ops").strip()[:64] or "acme-ops"
+    raw_tenant = request.headers.get("X-Tenant-Id", "acme-ops").strip()
+    tenant_id = re.sub(r"[^a-zA-Z0-9._-]", "", raw_tenant)[:64] or "acme-ops"
 
     if admin_api_key:
         presented = request.headers.get("X-Admin-Key", "").strip()

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models import Vendor, VendorAlias
 
@@ -80,8 +80,14 @@ def resolve_vendor(
         if vendor is not None:
             return MatchResult(vendor=vendor, confidence=1.0, method="exact_alias")
 
-    # 2. Scan tenant vendors + aliases for fuzzy entity match.
-    vendors = session.execute(select(Vendor).where(Vendor.tenant_id == tenant_id)).scalars().all()
+    # 2. Scan tenant vendors + aliases for fuzzy entity match (eager-loaded to avoid N+1 queries).
+    vendors = (
+        session.execute(
+            select(Vendor).where(Vendor.tenant_id == tenant_id).options(selectinload(Vendor.aliases))
+        )
+        .scalars()
+        .all()
+    )
     best_vendor: Vendor | None = None
     best_score = 0.0
     exact_canonical = False

@@ -39,12 +39,17 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
     if existing > 0:
         return False
 
+    id_prefix = "" if tenant_id == "acme-ops" else f"{tenant_id}-"
+
+    def tid(base: str) -> str:
+        return f"{id_prefix}{base}"
+
     vendors_spec = [
-        ("vnd-apex", "Apex Logistics", "84-2291044", 30, "low", ["Apex Logistics LLC", "APEX LOGISTICS INC.", "Apex Log."]),
-        ("vnd-northstar", "Northstar Semiconductor", "91-4402819", 45, "standard", ["Northstar Semi", "N-Star Semi Co.", "NORTHSTAR SEMICONDUCTOR CORP"]),
-        ("vnd-summit", "Summit Packaging", "37-8812041", 30, "low", ["Summit Packaging Inc.", "SUMMIT PKG LLC"]),
-        ("vnd-pacific", "Pacific Cloud Hardware", "46-9102345", 30, "standard", ["Pacific Cloud HW", "Pacific Cloud Hardware Ltd."]),
-        ("vnd-cobalt", "Cobalt Industrial Supply", "52-7719203", 15, "elevated", ["Cobalt Supply Co.", "COBALT INDUSTRIAL"]),
+        (tid("vnd-apex"), "Apex Logistics", "84-2291044", 30, "low", ["Apex Logistics LLC", "APEX LOGISTICS INC.", "Apex Log."]),
+        (tid("vnd-northstar"), "Northstar Semiconductor", "91-4402819", 45, "standard", ["Northstar Semi", "N-Star Semi Co.", "NORTHSTAR SEMICONDUCTOR CORP"]),
+        (tid("vnd-summit"), "Summit Packaging", "37-8812041", 30, "low", ["Summit Packaging Inc.", "SUMMIT PKG LLC"]),
+        (tid("vnd-pacific"), "Pacific Cloud Hardware", "46-9102345", 30, "standard", ["Pacific Cloud HW", "Pacific Cloud Hardware Ltd."]),
+        (tid("vnd-cobalt"), "Cobalt Industrial Supply", "52-7719203", 15, "elevated", ["Cobalt Supply Co.", "COBALT INDUSTRIAL"]),
     ]
 
     seen_norms: set[str] = set()
@@ -83,18 +88,18 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
     # Contract clauses enforced during reconciliation.
     clauses = [
         ContractClause(
-            id="cl-apex-freight",
+            id=tid("cl-apex-freight"),
             tenant_id=tenant_id,
-            vendor_id="vnd-apex",
+            vendor_id=tid("vnd-apex"),
             clause_type="freight_cap",
             freight_cap_usd=450.0,
             text_excerpt="MSA §4.2: Domestic freight charges shall not exceed $450.00 per PO without prior written VP approval.",
             source_doc="apex_msa_2026.pdf",
         ),
         ContractClause(
-            id="cl-ns-pricecap",
+            id=tid("cl-ns-pricecap"),
             tenant_id=tenant_id,
-            vendor_id="vnd-northstar",
+            vendor_id=tid("vnd-northstar"),
             clause_type="price_cap",
             sku="MCU-32BIT",
             max_unit_price=12.50,
@@ -102,9 +107,9 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
             source_doc="northstar_rider_a.pdf",
         ),
         ContractClause(
-            id="cl-summit-discount",
+            id=tid("cl-summit-discount"),
             tenant_id=tenant_id,
-            vendor_id="vnd-summit",
+            vendor_id=tid("vnd-summit"),
             clause_type="volume_discount",
             discount_pct=5.0,
             text_excerpt="MSA §6.1: Orders of 100+ units receive an automatic 5.0% volume discount.",
@@ -125,10 +130,10 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
     ) -> PurchaseOrder:
         total = round(sum(q * p for _, _, q, p in lines), 2)
         po = PurchaseOrder(
-            id=f"po-{po_num.lower()}",
+            id=tid(f"po-{po_num.lower()}"),
             tenant_id=tenant_id,
             po_number=po_num,
-            vendor_id=vendor_id,
+            vendor_id=tid(vendor_id),
             total_usd=total,
             issued_at=issued_at,
             source_ref="netsuite_erp_sync",
@@ -141,11 +146,11 @@ def seed_demo_data(session: Session, settings: Settings, tenant_id: str = "acme-
 
         if delivered:
             ship = Shipment(
-                id=f"sh-{po_num.lower()}",
+                id=tid(f"sh-{po_num.lower()}"),
                 tenant_id=tenant_id,
                 shipment_number=f"SHP-{po_num.split('-')[1]}",
                 po_number=po_num,
-                vendor_id=vendor_id,
+                vendor_id=tid(vendor_id),
                 carrier="FedEx Freight" if vendor_id == "vnd-apex" else "UPS Supply Chain",
                 delivered=True,
                 pod_signed_by=pod_signer,

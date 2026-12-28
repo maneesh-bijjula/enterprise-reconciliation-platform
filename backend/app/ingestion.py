@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import time
 import uuid
 from typing import Any
@@ -63,10 +64,12 @@ def ingest_po_csv(
     filename: str = "erp_po_export.csv",
 ) -> IngestionBatch:
     t0 = time.perf_counter()
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
-    raw_headers = [h.strip() for h in (reader.fieldnames or []) if h]
+    cleaned_csv = csv_text.lstrip("\ufeff").strip()
+    reader = csv.DictReader(io.StringIO(cleaned_csv))
+    raw_headers = [h.strip() for h in (reader.fieldnames or []) if h and h.strip()]
 
     mapped_headers: dict[str, str] = {}
+    canonical_sources: dict[str, list[str]] = {}
     drifted_aliases: dict[str, str] = {}
     unknown_columns: list[str] = []
     for h in raw_headers:
@@ -75,8 +78,10 @@ def ingest_po_csv(
             unknown_columns.append(h)
         else:
             mapped_headers[h] = canonical
+            canonical_sources.setdefault(canonical, []).append(h)
             if h.lower() != canonical:
                 drifted_aliases[h] = canonical
+    duplicate_aliases = {k: v for k, v in canonical_sources.items() if len(v) > 1}
 
     missing_required = sorted(REQUIRED_PO_FIELDS - set(mapped_headers.values()))
     batch = IngestionBatch(
@@ -91,9 +96,10 @@ def ingest_po_csv(
         schema_drift={
             "raw_columns": raw_headers,
             "remapped_aliases": drifted_aliases,
+            "duplicate_aliases": duplicate_aliases,
             "unknown_columns": unknown_columns,
             "missing_required": missing_required,
-            "drift_detected": bool(drifted_aliases or unknown_columns or missing_required),
+            "drift_detected": bool(drifted_aliases or duplicate_aliases or unknown_columns or missing_required),
         },
     )
     session.add(batch)
@@ -122,7 +128,9 @@ def ingest_po_csv(
         batch.total_rows += 1
         norm_row: dict[str, str] = {}
         for orig_col, canonical in mapped_headers.items():
-            norm_row[canonical] = (raw_row.get(orig_col) or "").strip()
+            val = (raw_row.get(orig_col) or "").strip()
+            if val or canonical not in norm_row:
+                norm_row[canonical] = val
 
         po_num = norm_row.get("po_number", "")
         vendor_name = norm_row.get("vendor_name", "")
@@ -145,8 +153,8 @@ def ingest_po_csv(
         try:
             qty = int(float(norm_row["quantity"]))
             price = float(norm_row["unit_price"].replace("$", "").replace(",", ""))
-            if qty <= 0 or price < 0:
-                raise ValueError("quantity must be > 0 and unit_price >= 0")
+            if not math.isfinite(qty) or not math.isfinite(price) or qty <= 0 or price < 0:
+                raise ValueError("quantity must be > 0 and unit_price must be finite and >= 0")
         except ValueError as exc:
             batch.quarantined_rows += 1
             session.add(
@@ -157,6 +165,21 @@ def ingest_po_csv(
                     connector="erp_po_csv",
                     row_number=row_num,
                     reason=f"Invalid numeric value: {exc}",
+                    raw_payload=dict(raw_row),
+                )
+            )
+            continue
+
+        if po_num in grouped_pos and grouped_pos[po_num]["vendor_name"].lower() != vendor_name.lower():
+            batch.quarantined_rows += 1
+            session.add(
+                QuarantineRecord(
+                    id=f"qr-{uuid.uuid4().hex[:10]}",
+                    tenant_id=tenant_id,
+                    batch_id=batch.id,
+                    connector="erp_po_csv",
+                    row_number=row_num,
+                    reason=f"Conflicting vendor '{vendor_name}' for PO {po_num} (expected '{grouped_pos[po_num]['vendor_name']}')",
                     raw_payload=dict(raw_row),
                 )
             )
@@ -272,7 +295,7 @@ def ingest_single_invoice(
         doc_id = doc.id
 
     unique_key = f"{req.invoice_number.strip().upper()}::{uuid.uuid4().hex[:6]}"
-    subtotal = req.subtotal_usd or round(sum(float(li.get("quantity", 0)) * float(li.get("unit_price", 0)) for li in req.lines), 2)
+    subtotal = req.subtotal_usd or round(sum(li.quantity * li.unit_price for li in req.lines), 2)
     inv = Invoice(
         id=f"inv-{uuid.uuid4().hex[:10]}",
         tenant_id=actor.tenant_id,
@@ -302,10 +325,10 @@ def ingest_single_invoice(
         session.add(
             InvoiceLine(
                 invoice_id=inv.id,
-                sku=str(li.get("sku", "")).strip(),
-                description=str(li.get("description", "")).strip(),
-                quantity=int(li.get("quantity", 0)),
-                unit_price=float(li.get("unit_price", 0.0)),
+                sku=li.sku.strip(),
+                description=li.description.strip(),
+                quantity=li.quantity,
+                unit_price=li.unit_price,
             )
         )
     session.flush()
