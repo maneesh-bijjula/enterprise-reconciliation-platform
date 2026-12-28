@@ -494,7 +494,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 lg:flex-nowrap flex-wrap">
           <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-xs">
             <span className="text-slate-400">Role</span>
             <select
@@ -503,9 +503,9 @@ export default function App() {
               onChange={(e) => setRole(e.target.value as Role)}
               className="rounded bg-slate-950 px-2 py-0.5 text-xs font-medium text-sky-300 focus:outline-none"
             >
-              <option value="operator">operator (escalate only)</option>
-              <option value="approver">approver (approve/reject/CM)</option>
-              <option value="admin">admin (security override)</option>
+              <option value="operator">operator</option>
+              <option value="approver">approver</option>
+              <option value="admin">admin</option>
             </select>
             <select
               aria-label="Active reviewer identity"
@@ -517,7 +517,7 @@ export default function App() {
               <option value="bob.patel@acme-ops.com">bob.patel</option>
             </select>
           </div>
-          <span className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
+          <span className="whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
             {stats
               ? `${stats.database_dialect} · ${gatewayStatus?.retrieval_backend ?? 'vector'} · ${stats.llm_mode}`
               : 'connecting…'}
