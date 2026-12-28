@@ -4,6 +4,10 @@ An end-to-end operational platform for **Forward Deployed Engineering** workflow
 
 Built with **Python (FastAPI, SQLAlchemy 2.0, Pydantic v2)**, **PostgreSQL 16 + pgvector** (with SQLite WAL fallback for single-container runs), **React 19 / TypeScript / Tailwind CSS**, and **Docker Compose**.
 
+**[Open Live Demo →](https://enterprise-reconciliation-platform.onrender.com)**
+
+![Enterprise Reconciliation Platform HITL Workbench showing 3-way match diff, verified citations, RBAC controls, and exception triage queue](docs/screenshots/workbench.png)
+
 ## Architecture
 
 ```mermaid
