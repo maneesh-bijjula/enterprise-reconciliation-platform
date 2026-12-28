@@ -1,0 +1,21 @@
+[project]
+name = "enterprise-reconciliation-platform"
+version = "1.0.0"
+description = "Multi-source ontology, 3-way match reconciliation, grounded AI extraction, HITL triage, and adversarial eval platform."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
