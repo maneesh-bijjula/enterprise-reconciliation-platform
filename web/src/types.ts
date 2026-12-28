@@ -80,6 +80,47 @@ export interface ExceptionCase {
     injection_findings: string[];
   } | null;
   lineage: Record<string, unknown>;
+  approvals?: Array<{
+    actor: string;
+    actor_role: string;
+    decision: string;
+    note: string;
+    created_at: string;
+  }>;
+  created_at: string;
+}
+
+export interface PolicyVersionItem {
+  id: string;
+  version: number;
+  name: string;
+  status: 'draft' | 'active' | 'archived' | string;
+  price_tolerance_pct: number;
+  qty_tolerance_units: number;
+  auto_approve_max_usd: number;
+  maker_checker_threshold_usd: number;
+  min_auto_confidence: number;
+  enforce_contract_caps: boolean;
+  notes: string;
+  created_by: string;
+  promoted_by: string;
+  created_at: string;
+  promoted_at: string;
+}
+
+export interface OutboxEventItem {
+  id: string;
+  event_type: string;
+  aggregate_id: string;
+  idempotency_key: string;
+  target_url: string;
+  signature_sha256: string;
+  status: 'pending' | 'retry' | 'delivered' | 'dead_letter' | string;
+  attempts: number;
+  max_attempts: number;
+  last_error: string;
+  next_attempt_at: string;
+  delivered_at: string;
   created_at: string;
 }
 

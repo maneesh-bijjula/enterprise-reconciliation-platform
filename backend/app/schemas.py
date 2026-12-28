@@ -76,6 +76,27 @@ class PolicySimulateRequest(BaseModel):
     enforce_contract_caps: bool = True
 
 
+class PolicyVersionCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    price_tolerance_pct: float = Field(default=2.0, ge=0.0, le=50.0, allow_inf_nan=False)
+    qty_tolerance_units: int = Field(default=0, ge=0, le=100)
+    auto_approve_max_usd: float = Field(default=10000.0, ge=0.0, le=1000000.0, allow_inf_nan=False)
+    maker_checker_threshold_usd: float = Field(default=15000.0, ge=0.0, le=1000000.0, allow_inf_nan=False)
+    min_auto_confidence: float = Field(default=0.88, ge=0.0, le=1.0, allow_inf_nan=False)
+    enforce_contract_caps: bool = True
+    notes: str = Field(default="", max_length=500)
+
+
+class TokenRequest(BaseModel):
+    actor: str = Field(..., min_length=1, max_length=120)
+    role: str = Field(..., pattern="^(operator|approver|admin)$")
+    tenant_id: str = Field(default="acme-ops", min_length=1, max_length=64)
+
+
+class OutboxFaultRequest(BaseModel):
+    fail_next_deliveries: int = Field(..., ge=0, le=20)
+
+
 class StatsResponse(BaseModel):
     total_invoices: int
     auto_approved: int

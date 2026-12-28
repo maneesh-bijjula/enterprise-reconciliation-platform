@@ -17,10 +17,11 @@ flowchart TD
     Ontology --> Match["3-Way Match Engine · Deterministic Rules + Grounded Extraction"]
     Match --> Guard["Prompt-Injection Guard · Citation Verification · Policy Gates"]
     Guard -- Clean & Under Cap --> Auto["Auto-Approve + Idempotent ERP Sync"]
-    Guard -- Exception / Risk --> HITL["HITL Workbench · Role-Gated Actions & Rollback"]
-    Auto --> Audit["Immutable Audit Ledger · CSV Export"]
-    HITL --> Audit
-    Ontology --> Eval["Adversarial Eval & Policy Sandbox · Precision / Recall / ROI"]
+    Guard -- Exception / Risk --> HITL["HITL Workbench · RBAC, Maker-Checker & Rollback"]
+    Auto --> Outbox["Transactional Outbox · HMAC-SHA256 Webhooks & Retries"]
+    HITL --> Outbox
+    Outbox --> Audit["Immutable Audit Ledger · CSV Export & /metrics"]
+    Ontology --> Eval["Adversarial Eval & Versioned Policy-as-Code"]
     Ontology --> Vector["Semantic Index · pgvector HNSW / Cosine Retrieval"]
     Vector --> HITL
 ```
@@ -34,13 +35,17 @@ flowchart TD
 - **3-Way Match & Contract Enforcement (`backend/app/reconciler.py`):** Detects `DUPLICATE_INVOICE`, disguised `NEAR_DUPLICATE_INVOICE`, `PRICE_VARIANCE`, `QUANTITY_MISMATCH` (accounting for damaged dock units), `FREIGHT_CAP_EXCEEDED`, `CONTRACT_DISCOUNT_MISSING`, `MISSING_POD`, `MISSING_PO`, `UNKNOWN_VENDOR`, `TOTAL_MISMATCH`, `HIGH_VALUE_THRESHOLD`, and `PROMPT_INJECTION_DETECTED`.
 - **Grounded AI Extraction & Injection Defense (`backend/app/extraction.py`, `security.py`):** Supports any OpenAI-compatible endpoint (including [`llm-gateway-and-eval-proxy`](https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy)) via `LLM_BASE_URL` with live health check (`/api/integrations/gateway-status`), deterministic grounded fallback, strict JSON validation, verbatim source-quote verification, role-tag sanitization, and automatic HITL escalation on indirect prompt injections embedded inside vendor documents.
 - **Interactive Policy Tuning Sandbox (`backend/app/policy_sim.py`):** Replays historical invoices non-destructively across custom `PRICE_TOLERANCE_PCT`, `QTY_TOLERANCE_UNITS`, `AUTO_APPROVE_MAX_USD`, `MIN_AUTO_CONFIDENCE`, and contract-cap guardrails, quantifying auto-clear gains against false-approval risk and leaked exposure.
-- **RBAC, Idempotent Write-Backs & Rollback (`backend/app/actions.py`):** Enforces `operator` (escalate/replay), `approver` (approve/reject/credit memo/rollback), and `admin` (approve or revert security-flagged injections). Every action carries a tenant-scoped idempotency key to prevent double ERP write-backs, writes an immutable `ActionLog` entry with `external_ref`, supports one-click status rollback, and neutralizes formula injection in CSV exports.
-- **Operator Workbench (`web/`):** 7-tab React console covering Exception Queue (side-by-side line diff, semantic contract/precedent matches, verified citations, live role switcher), Overview & ROI, Data Intake & Drift (binary PDF upload, drifted CSV, live invoice/injection testing, quarantine replay), Ontology Graph (semantic search), Policy Sandbox, Adversarial Eval, and Audit Log with authenticated CSV export.
+- **Transactional Outbox & Signed Webhooks (`backend/app/outbox.py`):** Atomically enqueues `outbox_events` in the same DB transaction as HITL approvals, rejections, credit memos, and rollbacks, draining them via a background relay worker with HMAC-SHA256 signatures, exponential backoff, dead-letter state, manual retry, and a live ERP outage simulator.
+- **Database Migrations (`backend/migrations/`):** Multi-revision **Alembic** schema history (`0001_initial_ontology` → `0002_v3_outbox_policies_auth`), exercised with `upgrade head → downgrade 0001 → upgrade head` in CI on both SQLite and PostgreSQL 16 + `pgvector`.
+- **Versioned Policy-as-Code & Maker-Checker (`backend/app/policies.py`, `actions.py`):** Stores versioned tenant policies (`draft → active → archived`, with `approver` draft creation and `admin` promotion/rollback) and enforces **2-person separation of duties** for approvals at or above `maker_checker_threshold_usd` (`$15,000` default).
+- **HS256 JWT Auth Mode (`backend/app/auth.py`, `security.py`):** Supports strict `AUTH_MODE=jwt` verifying stdlib HMAC-SHA256 Bearer JWTs (`sub`, `role`, `tenant_id`, `exp`) and ignoring client `X-Actor-Role`/`X-Tenant-Id` headers, with `X-Admin-Key`-gated token minting.
+- **Observability (`backend/app/observability.py`):** Exposes Prometheus metrics at `GET /metrics` (HTTP request counters, latency histogram, case decisions, injection blocks, quarantine gauge, outbox states), structured JSON access logs, and `X-Request-Id` propagation.
+- **Operator Workbench (`web/`):** 7-tab React console covering Exception Queue (side-by-side line diff, semantic contract/precedent matches, verified citations, Maker-Checker reviewer switcher), Overview & ROI, Data Intake & Drift (binary PDF upload, drifted CSV, live invoice/injection testing, quarantine replay), Ontology Graph (semantic search), Policy Sandbox (simulation + version promotion), Adversarial Eval, and Audit Log (Transactional Outbox panel + authenticated CSV export).
 - **Customer Rollout Runbook:** See [docs/DEPLOYMENT_PLAYBOOK.md](docs/DEPLOYMENT_PLAYBOOK.md) for the discovery, ontology mapping, tolerance calibration, shadow-mode rollout, and rollback process.
 
 ## Measured Benchmarks & Evaluation
 
-Verified locally (Python 3.14, SQLite WAL, 18 labeled enterprise cases + 500-row drifted ERP CSV batch):
+Verified locally (Python 3.14, SQLite WAL, 18 labeled enterprise cases + `backend/scripts/benchmark.py` 1,000-invoice load suite):
 
 | Metric | Result |
 | --- | ---: |
@@ -49,8 +54,10 @@ Verified locally (Python 3.14, SQLite WAL, 18 labeled enterprise cases + 500-row
 | Exception Code Exact Match | **`100.0%`** |
 | Citation Grounding Rate | **`100.0%`** |
 | Indirect Prompt-Injection Block Rate | **`100.0%`** |
-| Seed + Entity Resolution + 3-Way Match (`18` invoices) | **`53.52 ms`** |
-| Drifted Legacy CSV Ingestion (`500` rows) | **`2,802 rows/s`** (`178.45 ms`) |
+| Drifted Legacy CSV Ingestion (`1,000` rows) | **`2,749 rows/s`** (`363.73 ms`) |
+| 3-Way Match Reconciliation (`1,000` invoices) | **`192 inv/s`** (`p50 4.42 ms` · `p95 7.60 ms` · `p99 22.63 ms`) |
+| Policy Sandbox Replay (`50` runs × `1,018` invoices) | **`p50 19.98 ms`** · **`p95 40.18 ms`** |
+| Concurrent Semantic Search (`200` queries, `c=8`) | **`3,239 qps`** (`p50 2.09 ms` · `p95 5.16 ms`) |
 | Discrepancies Flagged on Seeded Batch | **`$15,280.80`** (`2.80` manual hrs saved) |
 
 ## Run with Docker Compose (PostgreSQL 16 + pgvector)
@@ -66,7 +73,9 @@ Open http://localhost:8000 for the operator workbench. Optionally set `LLM_BASE_
 ## Verification
 
 ```bash
-cd backend && ruff check app tests && pytest -v
+cd backend && ruff check app tests scripts && pytest -v
+cd backend && alembic upgrade head && alembic downgrade 0001_initial_ontology && alembic upgrade head
+cd backend && python scripts/benchmark.py
 cd web && npm ci && npm run typecheck && npm run build
 ```
 

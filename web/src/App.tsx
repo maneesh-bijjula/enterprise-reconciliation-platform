@@ -31,6 +31,7 @@ import type {
   IngestionBatch,
   KnowledgeSearchResult,
   OntologyData,
+  OutboxEventItem,
   QuarantineRecord,
   Role,
   Stats,
@@ -88,6 +89,7 @@ function statusStyle(st: string): string {
 export default function App() {
   const [tab, setTab] = useState<Tab>('queue');
   const [role, setRole] = useState<Role>('approver');
+  const [actorName, setActorName] = useState<string>('alice.chen@acme-ops.com');
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -120,6 +122,8 @@ export default function App() {
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
   const [runningEval, setRunningEval] = useState(false);
   const [audit, setAudit] = useState<AuditItem[]>([]);
+  const [outboxEvents, setOutboxEvents] = useState<OutboxEventItem[]>([]);
+  const [outageRemaining, setOutageRemaining] = useState(0);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [similarContext, setSimilarContext] = useState<KnowledgeSearchResult | null>(null);
   const [kbQuery, setKbQuery] = useState('freight surcharge volume discount');
@@ -135,21 +139,25 @@ export default function App() {
   }, []);
 
   const onPolicyError = useCallback((msg: string) => flash('err', msg), [flash]);
+  const onPolicyNotice = useCallback((msg: string) => flash('ok', msg), [flash]);
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [sData, cData, bData, oData, eData, aData, gData] = await Promise.all([
-        apiFetch<Stats>('/api/stats', role),
-        apiFetch<{ items: ExceptionCase[] }>('/api/cases', role),
+      const [sData, cData, bData, oData, eData, aData, obxData, gData] = await Promise.all([
+        apiFetch<Stats>('/api/stats', role, {}, actorName),
+        apiFetch<{ items: ExceptionCase[] }>('/api/cases', role, {}, actorName),
         apiFetch<{ batches: IngestionBatch[]; quarantined: QuarantineRecord[]; sample_drift_csv: string }>(
           '/api/ingest/batches',
-          role
+          role,
+          {},
+          actorName
         ),
-        apiFetch<OntologyData>('/api/ontology', role),
-        apiFetch<{ runs: EvalRun[] }>('/api/evals', role),
-        apiFetch<{ items: AuditItem[] }>('/api/audit', role),
-        apiFetch<GatewayStatus>('/api/integrations/gateway-status', role),
+        apiFetch<OntologyData>('/api/ontology', role, {}, actorName),
+        apiFetch<{ runs: EvalRun[] }>('/api/evals', role, {}, actorName),
+        apiFetch<{ items: AuditItem[] }>('/api/audit', role, {}, actorName),
+        apiFetch<{ items: OutboxEventItem[]; simulated_failures_remaining: number }>('/api/outbox', role, {}, actorName),
+        apiFetch<GatewayStatus>('/api/integrations/gateway-status', role, {}, actorName),
       ]);
       setStats(sData);
       setCases(cData.items);
@@ -162,13 +170,15 @@ export default function App() {
       setOntology(oData);
       setEvalRuns(eData.runs);
       setAudit(aData.items);
+      setOutboxEvents(obxData.items);
+      setOutageRemaining(obxData.simulated_failures_remaining);
       setGatewayStatus(gData);
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to reach reconciliation backend');
     } finally {
       setLoading(false);
     }
-  }, [flash, role]);
+  }, [actorName, flash, role]);
 
   useEffect(() => {
     void refreshAll();
@@ -176,7 +186,7 @@ export default function App() {
 
   const filteredCases = cases.filter((c) => {
     if (statusFilter === 'all') return true;
-    if (statusFilter === 'open') return c.status === 'open' || c.status === 'escalated';
+    if (statusFilter === 'open') return c.status === 'open' || c.status === 'escalated' || c.status === 'pending_second_approval';
     if (statusFilter === 'resolved') return c.status === 'approved' || c.status === 'rejected' || c.status === 'credit_requested';
     return c.status === statusFilter;
   });
@@ -209,10 +219,15 @@ export default function App() {
       const res = await apiFetch<{
         action: { external_ref: string; new_status: string };
         replayed_idempotent: boolean;
-      }>(`/api/cases/${selectedCase.id}/actions`, role, {
-        method: 'POST',
-        body: JSON.stringify({ action, note: actionNote, idempotency_key: idemKey }),
-      });
+      }>(
+        `/api/cases/${selectedCase.id}/actions`,
+        role,
+        {
+          method: 'POST',
+          body: JSON.stringify({ action, note: actionNote, idempotency_key: idemKey }),
+        },
+        actorName
+      );
       flash('ok', `Executed ${action} → ${res.action.new_status} (${res.action.external_ref})`);
       setActionNote('');
       await refreshAll();
@@ -411,6 +426,41 @@ export default function App() {
     }
   };
 
+  const handleDispatchOutbox = async () => {
+    try {
+      const res = await apiFetch<{ delivered: number; retried: number; dead_lettered: number }>(
+        '/api/outbox/dispatch?force_due=true',
+        role,
+        { method: 'POST' },
+        actorName
+      );
+      flash('ok', `Outbox relay: ${res.delivered} delivered, ${res.retried} retried, ${res.dead_lettered} dead-lettered`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Outbox dispatch failed');
+    }
+  };
+
+  const handleToggleOutage = async (count: number) => {
+    try {
+      await apiFetch('/api/outbox/fault', role, { method: 'POST', body: JSON.stringify({ fail_next_deliveries: count }) }, actorName);
+      flash('ok', count > 0 ? `Simulated ERP outage armed (next ${count} deliveries fail)` : 'Simulated ERP outage cleared');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to configure outage simulation');
+    }
+  };
+
+  const handleRetryOutbox = async (eventId: string) => {
+    try {
+      await apiFetch(`/api/outbox/${eventId}/retry`, role, { method: 'POST' }, actorName);
+      flash('ok', 'Outbox event re-queued for delivery');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Retry requires approver role');
+    }
+  };
+
   const runEval = async () => {
     setRunningEval(true);
     try {
@@ -456,6 +506,15 @@ export default function App() {
               <option value="operator">operator (escalate only)</option>
               <option value="approver">approver (approve/reject/CM)</option>
               <option value="admin">admin (security override)</option>
+            </select>
+            <select
+              aria-label="Active reviewer identity"
+              value={actorName}
+              onChange={(e) => setActorName(e.target.value)}
+              className="rounded bg-slate-950 px-2 py-0.5 text-xs font-mono text-emerald-300 focus:outline-none"
+            >
+              <option value="alice.chen@acme-ops.com">alice.chen</option>
+              <option value="bob.patel@acme-ops.com">bob.patel</option>
             </select>
           </div>
           <span className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
@@ -786,6 +845,12 @@ export default function App() {
                   {selectedCase.prompt_injection_blocked && role !== 'admin' && (
                     <div className="text-[11px] text-rose-300">
                       Security gate: approving this prompt-injection case requires <span className="font-mono font-semibold">admin</span> role.
+                    </div>
+                  )}
+                  {selectedCase.approvals && selectedCase.approvals.length > 0 && (
+                    <div className="text-[11px] text-amber-300">
+                      Maker-Checker approvals ({selectedCase.approvals.length}/2):{' '}
+                      {selectedCase.approvals.map((a) => `${a.actor} (${a.actor_role})`).join(', ')}
                     </div>
                   )}
                   <div className="flex flex-wrap gap-2">
@@ -1248,7 +1313,12 @@ export default function App() {
 
       {/* 4b. Policy Tuning Sandbox */}
       {tab === 'sandbox' && (
-        <PolicySandbox role={role} onError={onPolicyError} />
+        <PolicySandbox
+          role={role}
+          actorName={actorName}
+          onError={onPolicyError}
+          onNotice={onPolicyNotice}
+        />
       )}
 
       {/* 5. Adversarial Eval */}
@@ -1325,7 +1395,94 @@ export default function App() {
 
       {/* 6. Audit Log */}
       {tab === 'audit' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
+          {/* Transactional Outbox Panel */}
+          <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Transactional Outbox (Signed ERP Webhooks)</h2>
+                <p className="text-xs text-slate-400">
+                  Queued atomically in the same DB transaction as approvals with HMAC-SHA256 signatures, exponential backoff, and dead-letter recovery.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleOutage(outageRemaining > 0 ? 0 : 3)}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                    outageRemaining > 0
+                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                  }`}
+                >
+                  {outageRemaining > 0 ? `Outage Active (${outageRemaining} fails left) · Clear` : 'Simulate ERP Outage (3 fails)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDispatchOutbox()}
+                  className="cursor-pointer rounded-lg bg-sky-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-sky-400"
+                >
+                  Dispatch Outbox
+                </button>
+              </div>
+            </div>
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Event</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2">Attempts</th>
+                    <th className="px-3 py-2">HMAC Signature</th>
+                    <th className="px-3 py-2">Error</th>
+                    <th className="px-3 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                  {outboxEvents.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-4 text-center font-sans text-xs text-slate-500">
+                        Approve, reject, or issue a credit memo on any case to enqueue a signed ERP webhook event.
+                      </td>
+                    </tr>
+                  )}
+                  {outboxEvents.map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="px-3 py-2 text-white">{ev.event_type}</td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] ${
+                            ev.status === 'delivered'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : ev.status === 'dead_letter'
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {ev.status}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-slate-300">{ev.attempts}/{ev.max_attempts}</td>
+                      <td className="px-3 py-2 text-sky-300">{ev.signature_sha256.slice(0, 22)}…</td>
+                      <td className="px-3 py-2 max-w-[220px] truncate text-rose-300">{ev.last_error || '—'}</td>
+                      <td className="px-3 py-2 text-right">
+                        {ev.status !== 'delivered' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetryOutbox(ev.id)}
+                            className="cursor-pointer rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">Immutable Action &amp; Write-Back Ledger</h2>
             <button

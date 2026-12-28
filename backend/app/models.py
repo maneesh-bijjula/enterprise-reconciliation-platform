@@ -303,3 +303,60 @@ class KnowledgeChunk(Base):
     embedding_json: Mapped[list[float]] = mapped_column(JSON, default=list)
     embedding_model: Mapped[str] = mapped_column(String(64), default="hash-trigram-128d")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+    __table_args__ = (UniqueConstraint("tenant_id", "idempotency_key", name="uq_outbox_tenant_idem"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, default="acme-ops")
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    aggregate_id: Mapped[str] = mapped_column(String(64), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), index=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    target_url: Mapped[str] = mapped_column(String(255), default="")
+    signature_sha256: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(32), index=True, default="pending")  # pending, retry, delivered, dead_letter
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PolicyVersion(Base):
+    __tablename__ = "policy_versions"
+    __table_args__ = (UniqueConstraint("tenant_id", "version", name="uq_policy_tenant_ver"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, default="acme-ops")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    name: Mapped[str] = mapped_column(String(120), default="Policy Draft")
+    status: Mapped[str] = mapped_column(String(32), index=True, default="draft")  # draft, active, archived
+    price_tolerance_pct: Mapped[float] = mapped_column(Float, default=2.0)
+    qty_tolerance_units: Mapped[int] = mapped_column(Integer, default=0)
+    auto_approve_max_usd: Mapped[float] = mapped_column(Float, default=10000.0)
+    maker_checker_threshold_usd: Mapped[float] = mapped_column(Float, default=15000.0)
+    min_auto_confidence: Mapped[float] = mapped_column(Float, default=0.88)
+    enforce_contract_caps: Mapped[bool] = mapped_column(Boolean, default=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="system")
+    promoted_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CaseApproval(Base):
+    __tablename__ = "case_approvals"
+    __table_args__ = (UniqueConstraint("case_id", "actor", name="uq_case_approval_actor"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, default="acme-ops")
+    case_id: Mapped[str] = mapped_column(ForeignKey("exception_cases.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(128))
+    actor_role: Mapped[str] = mapped_column(String(32))
+    decision: Mapped[str] = mapped_column(String(32), default="approve")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

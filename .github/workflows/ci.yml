@@ -23,7 +23,7 @@ jobs:
       - run: pytest -v
 
   postgres:
-    name: PostgreSQL 16 + pgvector Integration
+    name: PostgreSQL 16 + pgvector + Alembic CI
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -50,6 +50,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: alembic upgrade head && alembic downgrade 0001_initial_ontology && alembic upgrade head
       - run: pytest -v tests/test_v2.py -k postgres_pgvector
 
   web:
