@@ -1,0 +1,51 @@
+groups:
+  - name: enterprise-reconciliation-platform
+    rules:
+      - alert: ReconcileOutboxDeadLettersPresent
+        expr: reconcile_outbox_events_total{status="dead_letter"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Transactional outbox has dead-lettered ERP webhooks"
+          description: "Inspect the Audit Log & Outbox tab or GET /api/outbox and replay after ERP recovery."
+
+      - alert: ReconcileQuarantineBacklogHigh
+        expr: reconcile_quarantine_open > 25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Open dead-letter quarantine rows exceeded 25"
+          description: "Upstream CSV/PDF schema drift detected; inspect Data Intake & Drift quarantine queue."
+
+      - alert: ReconcilePromptInjectionSpike
+        expr: increase(reconcile_prompt_injections_blocked_total[10m]) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Multiple indirect prompt-injection attempts blocked"
+          description: "Vendor invoices triggered prompt-injection escalation in the last 10 minutes."
+
+      - alert: ReconcileHttpP95LatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(reconcile_http_request_duration_seconds_bucket[5m])) by (le)) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconciliation API p95 latency exceeded 250ms"
+          description: "Check PostgreSQL/pgvector pool saturation, LLM gateway latency, or batch ingestion load."
+
+      - alert: ReconcileHttp5xxRateHigh
+        expr: |
+          (
+            sum(rate(reconcile_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(reconcile_http_requests_total[5m])), 0.001)
+          ) > 0.02
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation API 5xx error rate exceeded 2%"
+          description: "Inspect structured JSON logs filtered by X-Request-Id."
