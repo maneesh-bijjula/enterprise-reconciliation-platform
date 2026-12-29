@@ -43,6 +43,28 @@ flowchart TD
 - **Operator Workbench (`web/`):** 7-tab React console covering Exception Queue (side-by-side line diff, semantic contract/precedent matches, verified citations, Maker-Checker reviewer switcher), Overview & ROI, Data Intake & Drift (binary PDF upload, drifted CSV, live invoice/injection testing, quarantine replay), Ontology Graph (semantic search), Policy Sandbox (simulation + version promotion), Adversarial Eval, and Audit Log (Transactional Outbox panel + authenticated CSV export).
 - **Customer Rollout Runbook:** See [docs/DEPLOYMENT_PLAYBOOK.md](docs/DEPLOYMENT_PLAYBOOK.md) for the discovery, ontology mapping, tolerance calibration, shadow-mode rollout, and rollback process.
 
+## Workbench Walkthrough
+
+| Data Intake, PDF Parser & Quarantine | Policy Sandbox & Maker-Checker Thresholds |
+| :---: | :---: |
+| ![Binary PDF upload, schema-drifted CSV ingestion, live invoice submission, and dead-letter quarantine](docs/screenshots/intake.png) | ![Interactive policy variance tuning sliders, baseline vs simulated risk replay, and Policy-as-Code drafts](docs/screenshots/policy.png) |
+
+| Transactional Outbox & Immutable Audit Ledger |
+| :---: |
+| ![Transactional outbox HMAC-SHA256 webhook relay with ERP outage simulation and immutable audit ledger](docs/screenshots/outbox.png) |
+
+## Measured HTTP Concurrency (`backend/scripts/loadtest_http.py`)
+
+Measured locally against a live **`uvicorn`** server (SQLite WAL, `12` concurrent workers, `240` requests/endpoint):
+
+| Endpoint (`c=12`, `n=240`) | RPS | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /healthz` | **`1,846`** | `5.90` | `9.14` | `10.42` | **`0`** |
+| `GET /api/stats` | **`459`** | `26.05` | `34.93` | `38.95` | **`0`** |
+| `GET /api/cases` | **`210`** | `55.67` | `78.63` | `89.23` | **`0`** |
+| `GET /api/search/knowledge?q=freight+cap+discount` | **`1,125`** | `8.97` | `18.45` | `20.82` | **`0`** |
+| `GET /metrics` | **`1,305`** | `7.46` | `18.65` | `27.97` | **`0`** |
+
 ## Measured Benchmarks & Evaluation
 
 Verified locally (Python 3.14, SQLite WAL, 18 labeled enterprise cases + `backend/scripts/benchmark.py` 1,000-invoice load suite):
@@ -60,6 +82,14 @@ Verified locally (Python 3.14, SQLite WAL, 18 labeled enterprise cases + `backen
 | Concurrent Semantic Search (`200` queries, `c=8`) | **`3,239 qps`** (`p50 2.09 ms` · `p95 5.16 ms`) |
 | Discrepancies Flagged on Seeded Batch | **`$15,280.80`** (`2.80` manual hrs saved) |
 
+## Production Artifacts & Engineering Decisions
+
+- **Architecture Decision Records:** [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) (6 ADRs covering Transactional Outbox, `pgvector` HNSW + fallback, deterministic + citation grounding, Maker-Checker + HS256 JWT, non-destructive policy replay, and dead-letter quarantine).
+- **Customer Rollout Playbook:** [docs/DEPLOYMENT_PLAYBOOK.md](docs/DEPLOYMENT_PLAYBOOK.md).
+- **OpenAPI 3.1 Spec:** [api/openapi.json](api/openapi.json) (`30` endpoints exported directly from FastAPI `app.openapi()`).
+- **Observability:** Importable [Grafana dashboard](deploy/observability/grafana-dashboard.json) and [Prometheus alert rules](deploy/observability/prometheus-alerts.yml) (outbox dead-letters, quarantine backlog, prompt-injection spikes, p95 latency, 5xx rate).
+- **CI Security & Container Delivery:** GitHub Actions runs `ruff check app tests scripts`, `pytest`, `pip-audit` vulnerability scanning, Alembic `upgrade → downgrade → upgrade` on real `pgvector/pgvector:pg16`, frontend typecheck/build, and **GHCR** multi-tag image publishing on `main` and `v*` releases.
+
 ## Run with Docker Compose (PostgreSQL 16 + pgvector)
 
 ```bash
@@ -76,6 +106,7 @@ Open http://localhost:8000 for the operator workbench. Optionally set `LLM_BASE_
 cd backend && ruff check app tests scripts && pytest -v
 cd backend && alembic upgrade head && alembic downgrade 0001_initial_ontology && alembic upgrade head
 cd backend && python scripts/benchmark.py
+cd backend && python scripts/loadtest_http.py
 cd web && npm ci && npm run typecheck && npm run build
 ```
 
